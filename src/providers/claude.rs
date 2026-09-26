@@ -1,22 +1,26 @@
 use crate::engine::FetchOptions;
-use crate::engine::accounts::AccountContext;
+use crate::engine::accounts::{self, AccountContext};
 use crate::engine::snapshot::{
-    FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaUnit, QuotaWindow, UsageMetric,
-    WindowType,
+    AccountIdentity, FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaUnit,
+    QuotaWindow, UsageMetric, WindowType,
 };
-use crate::utils::{find_home_file, network_error_message};
+use crate::utils::network_error_message;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_BETA_HEADER: &str = "oauth-2025-04-20";
-const CLAUDE_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
+const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
+const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_REFRESH_BUFFER_SECONDS: i64 = 120;
+/// A refresh lock older than this is left over from a crashed process.
+const REFRESH_LOCK_STALE_SECONDS: u64 = 60;
+const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Clone)]
 struct ClaudeCredentials {
@@ -26,50 +30,215 @@ struct ClaudeCredentials {
     plan: Option<String>,
     source_label: String,
     refresh_token: Option<String>,
+    refresh_expires_at_epoch: Option<i64>,
+}
+
+/// Where one account's Claude Code login lives and who may refresh it.
+#[derive(Debug, Clone)]
+pub struct CredentialSource {
+    pub credentials: PathBuf,
+    /// Claude Code's `.claude.json` beside the login, which names the account.
+    pub metadata: Option<PathBuf>,
+    pub label: String,
+    /// Only a login that `remaining` owns is refreshed here. Claude Code's own
+    /// login (`~/.claude`) is read-only: rotating its refresh token under a
+    /// running `claude` session could sign that session out.
+    pub owned: bool,
+    pub account_name: Option<String>,
+}
+
+impl CredentialSource {
+    pub fn resolve(account: &AccountContext) -> Self {
+        let id = ProviderId::Claude;
+        let explicit_refresh = account
+            .setting(&["refresh"])
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(dir) = account.setting_path(&["config_dir", "claude_config_dir"]) {
+            return Self {
+                credentials: dir.join(".credentials.json"),
+                metadata: Some(metadata_for_dir(&dir)),
+                label: accounts::collapse_home(&dir),
+                owned: explicit_refresh || accounts::is_managed_path(id, &dir),
+                account_name: account.name.clone(),
+            };
+        }
+        if let Some(file) = account.setting_path(&["credentials_file", "auth_file"]) {
+            return Self {
+                metadata: file.parent().map(metadata_for_dir),
+                label: accounts::collapse_home(&file),
+                owned: explicit_refresh || accounts::is_managed_path(id, &file),
+                credentials: file,
+                account_name: account.name.clone(),
+            };
+        }
+        Self::ambient(account.name.clone())
+    }
+
+    /// Claude Code's current login: `$CLAUDE_CONFIG_DIR` or `~/.claude`.
+    fn ambient(account_name: Option<String>) -> Self {
+        let home = crate::utils::home_dir().unwrap_or_default();
+        match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
+            Some(dir) => {
+                let dir = PathBuf::from(dir);
+                Self {
+                    credentials: dir.join(".credentials.json"),
+                    metadata: Some(dir.join(".claude.json")),
+                    label: accounts::collapse_home(&dir),
+                    owned: false,
+                    account_name,
+                }
+            }
+            None => Self {
+                credentials: home.join(".claude/.credentials.json"),
+                metadata: Some(home.join(".claude.json")),
+                label: "~/.claude/.credentials.json".to_string(),
+                owned: false,
+                account_name,
+            },
+        }
+    }
+
+    fn relogin_hint(&self) -> String {
+        match (&self.account_name, self.owned) {
+            (Some(name), true) => format!("Run `remaining account login claude {}`.", name),
+            _ => "Run `claude` to sign in again.".to_string(),
+        }
+    }
+}
+
+/// `.claude.json` for a config dir. Claude Code keeps it inside the dir when
+/// `CLAUDE_CONFIG_DIR` is set, but beside it (`~/.claude.json`) for the
+/// default `~/.claude`.
+fn metadata_for_dir(dir: &Path) -> PathBuf {
+    let inside = dir.join(".claude.json");
+    if inside.exists() {
+        return inside;
+    }
+    match (dir.parent(), dir.file_name()) {
+        (Some(parent), Some(name)) if name == ".claude" => parent.join(".claude.json"),
+        _ => inside,
+    }
+}
+
+/// Snapshot of one login for `remaining account list`.
+pub struct LoginStatus {
+    pub identity: Option<AccountIdentity>,
+    pub plan: Option<String>,
+    pub access_expires_at: Option<i64>,
+    pub refresh_expires_at: Option<i64>,
+    pub error: Option<String>,
+}
+
+pub fn login_status(source: &CredentialSource) -> LoginStatus {
+    let identity = source.metadata.as_deref().and_then(read_identity);
+    match std::fs::read_to_string(&source.credentials)
+        .map_err(|_| "not signed in".to_string())
+        .and_then(|content| parse_credentials(&content, &source.label))
+    {
+        Ok(credentials) => LoginStatus {
+            identity,
+            plan: credentials.plan,
+            access_expires_at: credentials.expires_at_epoch,
+            refresh_expires_at: credentials.refresh_expires_at_epoch,
+            error: None,
+        },
+        Err(error) => LoginStatus {
+            identity,
+            plan: None,
+            access_expires_at: None,
+            refresh_expires_at: None,
+            error: Some(error),
+        },
+    }
+}
+
+/// Reads the signed-in account from Claude Code's `.claude.json`.
+pub fn read_identity(metadata: &Path) -> Option<AccountIdentity> {
+    let content = std::fs::read_to_string(metadata).ok()?;
+    let root: Value = serde_json::from_str(&content).ok()?;
+    let account = root.get("oauthAccount")?;
+    let account_id = first_string(account, &["accountUuid"])?;
+    let organization_id = first_string(account, &["organizationUuid"]).unwrap_or_default();
+    Some(AccountIdentity {
+        id: format!("{}:{}", account_id, organization_id),
+        email: first_string(account, &["emailAddress"]),
+        organization: first_string(account, &["organizationName"]),
+    })
+}
+
+/// Whether the organization is a shared workspace (Team/Enterprise) rather
+/// than a personal subscription, judged from `.claude.json`.
+pub fn is_shared_organization(metadata: &Path) -> bool {
+    std::fs::read_to_string(metadata)
+        .ok()
+        .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+        .and_then(|root| first_string(&root["oauthAccount"], &["organizationType"]))
+        .is_some_and(|kind| kind.contains("team") || kind.contains("enterprise"))
 }
 
 pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
+    let source = CredentialSource::resolve(account);
+    let client = reqwest::Client::new();
+    let (mut result, access_token) = fetch_usage(&client, options, &source).await;
+    result.identity = source.metadata.as_deref().and_then(read_identity);
+    if result.identity.is_none() {
+        if let Some(token) = access_token {
+            result.identity = fetch_profile_identity(&client, &token, options).await;
+        }
+    }
+    result
+}
+
+async fn fetch_usage(
+    client: &reqwest::Client,
+    options: &FetchOptions,
+    source: &CredentialSource,
+) -> (ProviderResult, Option<String>) {
     let id = ProviderId::Claude;
-    // Configured accounts may point at another credentials file
-    // (`{"credentials_file": "~/other/.credentials.json"}`).
-    let custom_path = account.setting_path(&["credentials_file", "auth_file"]);
-    let source_label = if custom_path.is_some() {
-        "configured credentials_file"
-    } else {
-        "~/.claude/.credentials.json"
-    };
-    let path = match custom_path.or_else(|| find_home_file(".claude/.credentials.json")) {
-        Some(path) => path,
-        None => {
-            return auth_result(
-                id,
-                "No Claude Code credentials found. Run `claude` to sign in.",
-                None,
+    let content = match std::fs::read_to_string(&source.credentials) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let message = format!("No Claude Code login found. {}", source.relogin_hint());
+            return (
+                auth_result(id, message, None, Some(source.label.clone())),
                 None,
             );
         }
-    };
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
         Err(_) => {
-            return auth_result(id, "Could not read Claude credentials file", None, None);
+            let result = auth_result(id, "Could not read Claude credentials file", None, None);
+            return (result, None);
         }
     };
-    let mut credentials = match parse_credentials(&content, source_label) {
+    let mut credentials = match parse_credentials(&content, &source.label) {
         Ok(credentials) => credentials,
-        Err(message) => return auth_result(id, message, None, None),
+        Err(message) => return (auth_result(id, message, None, None), None),
     };
 
-    let client = reqwest::Client::new();
-    let needs_refresh = credentials.expires_at_epoch.is_some_and(|expires| {
-        expires <= chrono::Utc::now().timestamp() + CLAUDE_REFRESH_BUFFER_SECONDS
-    });
-    if needs_refresh {
-        if let Some(refreshed) =
-            refresh_claude_credentials(&client, &credentials, &path, &content, &options.timeout)
-                .await
+    if credentials.is_expiring() && source.owned {
+        match refresh_claude_credentials(
+            client,
+            &credentials,
+            &source.credentials,
+            &options.timeout,
+        )
+        .await
         {
-            credentials = refreshed;
+            Ok(refreshed) => credentials = refreshed,
+            Err(RefreshError::Rejected) => {
+                let message = format!("Claude login has expired. {}", source.relogin_hint());
+                return (
+                    auth_result(
+                        id,
+                        message,
+                        credentials.plan,
+                        Some(credentials.source_label),
+                    ),
+                    None,
+                );
+            }
+            // Transient failures fall through: the old token may still work.
+            Err(RefreshError::Failed(_)) => {}
         }
     }
 
@@ -77,11 +246,22 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
         .expires_at_epoch
         .is_some_and(|expires| expires <= chrono::Utc::now().timestamp())
     {
-        return auth_result(
-            id,
-            "Claude OAuth token is expired. Run `claude` to refresh the login.",
-            credentials.plan,
-            Some(credentials.source_label),
+        let message = if source.owned {
+            format!(
+                "Claude login token could not be refreshed. {}",
+                source.relogin_hint()
+            )
+        } else {
+            "Claude Code login token is expired. Run `claude` once to refresh it.".to_string()
+        };
+        return (
+            auth_result(
+                id,
+                message,
+                credentials.plan,
+                Some(credentials.source_label),
+            ),
+            None,
         );
     }
 
@@ -91,14 +271,29 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
             .iter()
             .any(|scope| scope == "user:profile")
     {
-        return auth_result(
-            id,
-            "Claude OAuth token is missing the user:profile scope. Run `claude setup-token`.",
-            credentials.plan,
-            Some(credentials.source_label),
+        return (
+            auth_result(
+                id,
+                "Claude OAuth token is missing the user:profile scope. Run `claude setup-token`.",
+                credentials.plan,
+                Some(credentials.source_label),
+            ),
+            None,
         );
     }
 
+    let access_token = credentials.access_token.clone();
+    let result = fetch_usage_with_token(client, options, credentials, source).await;
+    (result, Some(access_token))
+}
+
+async fn fetch_usage_with_token(
+    client: &reqwest::Client,
+    options: &FetchOptions,
+    credentials: ClaudeCredentials,
+    source: &CredentialSource,
+) -> ProviderResult {
+    let id = ProviderId::Claude;
     let response = client
         .get(CLAUDE_USAGE_URL)
         .header(
@@ -127,11 +322,14 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
         let message = if status.as_u16() == 403 && body_text.contains("user:profile") {
             "Claude OAuth token does not meet the user:profile scope requirement. Run `claude setup-token`."
         } else {
-            "Claude OAuth authentication failed. Run `claude` to re-authenticate."
+            &format!(
+                "Claude OAuth authentication failed. {}",
+                source.relogin_hint()
+            )
         };
         return auth_result(
             id,
-            message,
+            message.to_string(),
             credentials.plan,
             Some(credentials.source_label),
         );
@@ -202,6 +400,8 @@ fn parse_credentials(content: &str, source_label: &str) -> Result<ClaudeCredenti
     let subscription_type = first_string(oauth, &["subscriptionType", "subscription_type"]);
     let rate_limit_tier = first_string(oauth, &["rateLimitTier", "rate_limit_tier"]);
     let refresh_token = first_string(oauth, &["refreshToken", "refresh_token"]);
+    let refresh_expires_at_epoch = first_number(oauth, &["refreshTokenExpiresAt"])
+        .map(|value| (value / 1000.0).round() as i64);
 
     Ok(ClaudeCredentials {
         access_token,
@@ -210,59 +410,164 @@ fn parse_credentials(content: &str, source_label: &str) -> Result<ClaudeCredenti
         plan: claude_plan(subscription_type.as_deref(), rate_limit_tier.as_deref()),
         source_label: source_label.to_string(),
         refresh_token,
+        refresh_expires_at_epoch,
     })
 }
 
-async fn refresh_claude_credentials(
-    client: &reqwest::Client,
-    credentials: &ClaudeCredentials,
-    path: &Path,
-    original_content: &str,
-    timeout: &std::time::Duration,
-) -> Option<ClaudeCredentials> {
-    let refresh_token = credentials.refresh_token.as_deref()?;
+impl ClaudeCredentials {
+    fn is_expiring(&self) -> bool {
+        self.expires_at_epoch.is_some_and(|expires| {
+            expires <= chrono::Utc::now().timestamp() + CLAUDE_REFRESH_BUFFER_SECONDS
+        })
+    }
+}
 
+async fn fetch_profile_identity(
+    client: &reqwest::Client,
+    access_token: &str,
+    options: &FetchOptions,
+) -> Option<AccountIdentity> {
     let response = client
-        .post(CLAUDE_TOKEN_URL)
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": CLAUDE_CLIENT_ID,
-        }))
-        .timeout(*timeout)
+        .get(CLAUDE_PROFILE_URL)
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("Accept", "application/json")
+        .header("anthropic-beta", CLAUDE_BETA_HEADER)
+        .header("User-Agent", "claude-code/2.1.0")
+        .timeout(*options.timeout.as_ref())
         .send()
         .await
         .ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let body: Value = response
-        .text()
-        .await
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())?;
-    let access_token = body
-        .get("access_token")
-        .and_then(Value::as_str)?
-        .to_string();
-    let new_refresh_token = first_string(&body, &["refresh_token"]);
-    let expires_in = first_number(&body, &["expires_in"]).unwrap_or(3600.0);
-    let expires_at_epoch = chrono::Utc::now().timestamp() + expires_in.round() as i64;
+    let body: Value = response.json().await.ok()?;
+    parse_profile_identity(&body)
+}
 
-    if let Ok(current) = std::fs::read_to_string(path) {
-        if current != original_content {
-            return parse_credentials(&current, &credentials.source_label).ok();
+fn parse_profile_identity(body: &Value) -> Option<AccountIdentity> {
+    let account = body.get("account")?;
+    let account_id = first_string(account, &["uuid"])?;
+    let organization = body.get("organization");
+    let organization_id = organization
+        .and_then(|org| first_string(org, &["uuid"]))
+        .unwrap_or_default();
+    Some(AccountIdentity {
+        id: format!("{}:{}", account_id, organization_id),
+        email: first_string(account, &["email_address", "email"]),
+        organization: organization.and_then(|org| first_string(org, &["name"])),
+    })
+}
+
+enum RefreshError {
+    /// The server refused the refresh token; only a new login helps.
+    Rejected,
+    Failed(#[allow(dead_code)] String),
+}
+
+/// Exclusive lock beside a credentials file, so that the panel and a CLI run
+/// never spend the same (possibly single-use) refresh token twice.
+struct RefreshLock(PathBuf);
+
+impl RefreshLock {
+    async fn acquire(credentials: &Path) -> Option<Self> {
+        let path = credentials.with_file_name(".credentials.json.remaining-lock");
+        let deadline = std::time::Instant::now() + REFRESH_LOCK_WAIT;
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(_) => return Some(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > REFRESH_LOCK_STALE_SECONDS);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                Err(_) => return None,
+            }
         }
     }
+}
 
-    let mut root: Value = serde_json::from_str(original_content).ok()?;
+impl Drop for RefreshLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn refresh_claude_credentials(
+    client: &reqwest::Client,
+    credentials: &ClaudeCredentials,
+    path: &Path,
+    timeout: &std::time::Duration,
+) -> Result<ClaudeCredentials, RefreshError> {
+    let _lock = RefreshLock::acquire(path)
+        .await
+        .ok_or_else(|| RefreshError::Failed("refresh lock busy".to_string()))?;
+
+    // Another process may have refreshed while this one waited for the lock.
+    let content =
+        std::fs::read_to_string(path).map_err(|error| RefreshError::Failed(error.to_string()))?;
+    let current =
+        parse_credentials(&content, &credentials.source_label).map_err(RefreshError::Failed)?;
+    if !current.is_expiring() {
+        return Ok(current);
+    }
+    let refresh_token = current
+        .refresh_token
+        .as_deref()
+        .ok_or(RefreshError::Rejected)?;
+
+    let scope = (!current.scopes.is_empty()).then(|| current.scopes.join(" "));
+    let (status, text) = post_refresh(client, refresh_token, scope.as_deref(), timeout).await?;
+    // A scope the server no longer grants is not a dead login: retry once
+    // without it, as Claude Code does.
+    let (status, text) = if scope.is_some() && refresh_error_code(&text) == Some("invalid_scope") {
+        post_refresh(client, refresh_token, None, timeout).await?
+    } else {
+        (status, text)
+    };
+    if status == 401 || (status == 400 && refresh_error_code(&text) == Some("invalid_grant")) {
+        return Err(RefreshError::Rejected);
+    }
+    if !(200..300).contains(&status) {
+        return Err(RefreshError::Failed(format!("HTTP {}", status)));
+    }
+    let body: Value = serde_json::from_str(&text)
+        .map_err(|_| RefreshError::Failed("invalid token response".to_string()))?;
+    let access_token = first_string(&body, &["access_token"])
+        .ok_or_else(|| RefreshError::Failed("token response has no access_token".to_string()))?;
+    let new_refresh_token = first_string(&body, &["refresh_token"]);
+    let expires_in = first_number(&body, &["expires_in"]).unwrap_or(3600.0);
+    let now = chrono::Utc::now().timestamp();
+    let expires_at_epoch = now + expires_in.round() as i64;
+    let refresh_expires_at_epoch = first_number(&body, &["refresh_token_expires_in"])
+        .map(|seconds| now + seconds.round() as i64)
+        .or(current.refresh_expires_at_epoch);
+
+    let mut root: Value = serde_json::from_str(&content)
+        .map_err(|_| RefreshError::Failed("invalid credentials file".to_string()))?;
     let key = if root.get("claudeAiOauth").is_some() {
         "claudeAiOauth"
     } else {
         "claude_ai_oauth"
     };
-    let oauth = root.get_mut(key)?.as_object_mut()?;
+    let oauth = root
+        .get_mut(key)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| RefreshError::Failed("credentials file has no OAuth entry".to_string()))?;
     oauth.insert(
         "accessToken".to_string(),
         Value::String(access_token.clone()),
@@ -274,17 +579,62 @@ async fn refresh_claude_credentials(
     if let Some(new_refresh_token) = new_refresh_token.clone() {
         oauth.insert("refreshToken".to_string(), Value::String(new_refresh_token));
     }
+    if let Some(refresh_expires) = refresh_expires_at_epoch {
+        oauth.insert(
+            "refreshTokenExpiresAt".to_string(),
+            Value::from(refresh_expires * 1000),
+        );
+    }
+    write_private_json(path, &root).map_err(RefreshError::Failed)?;
 
-    write_private_json(path, &root).ok()?;
-
-    Some(ClaudeCredentials {
+    Ok(ClaudeCredentials {
         access_token,
         expires_at_epoch: Some(expires_at_epoch),
-        scopes: credentials.scopes.clone(),
-        plan: credentials.plan.clone(),
-        source_label: credentials.source_label.clone(),
-        refresh_token: new_refresh_token.or_else(|| credentials.refresh_token.clone()),
+        refresh_token: new_refresh_token.or(current.refresh_token),
+        refresh_expires_at_epoch,
+        ..current
     })
+}
+
+async fn post_refresh(
+    client: &reqwest::Client,
+    refresh_token: &str,
+    scope: Option<&str>,
+    timeout: &std::time::Duration,
+) -> Result<(u16, String), RefreshError> {
+    let mut request = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": CLAUDE_CLIENT_ID,
+    });
+    if let Some(scope) = scope {
+        request["scope"] = Value::String(scope.to_string());
+    }
+    let response = client
+        .post(CLAUDE_TOKEN_URL)
+        .header("Content-Type", "application/json")
+        .json(&request)
+        .timeout(*timeout)
+        .send()
+        .await
+        .map_err(|error| RefreshError::Failed(network_error_message(&error)))?;
+    let status = response.status().as_u16();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| RefreshError::Failed(network_error_message(&error)))?;
+    Ok((status, text))
+}
+
+/// OAuth `error` code of a token endpoint error body.
+fn refresh_error_code(body: &str) -> Option<&'static str> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let code = value
+        .get("error")
+        .and_then(|error| error.as_str().or_else(|| error.get("type")?.as_str()))?;
+    ["invalid_grant", "invalid_scope"]
+        .into_iter()
+        .find(|known| *known == code)
 }
 
 fn write_private_json(path: &Path, value: &Value) -> Result<(), String> {
@@ -399,6 +749,8 @@ fn parse_usage_response(
         credits: vec![],
         metrics,
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -574,6 +926,8 @@ fn auth_result(
         credits: vec![],
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -596,6 +950,8 @@ fn unavailable_result(
         credits: vec![],
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -624,6 +980,78 @@ mod tests {
         assert_eq!(credentials.scopes, vec!["user:profile"]);
         assert_eq!(credentials.plan.as_deref(), Some("Claude Team"));
         assert_eq!(credentials.source_label, "test");
+    }
+
+    #[test]
+    fn reads_account_identity_from_claude_json() {
+        let dir = std::env::temp_dir().join(format!("remaining-claude-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let metadata = dir.join(".claude.json");
+        std::fs::write(
+            &metadata,
+            r#"{"oauthAccount": {"accountUuid": "acc", "organizationUuid": "org",
+                "emailAddress": "me@example.com", "organizationName": "Team Org",
+                "organizationType": "claude_team"}}"#,
+        )
+        .unwrap();
+        let identity = read_identity(&metadata).unwrap();
+        assert_eq!(identity.id, "acc:org");
+        assert_eq!(identity.email.as_deref(), Some("me@example.com"));
+        assert_eq!(identity.organization.as_deref(), Some("Team Org"));
+        assert!(is_shared_organization(&metadata));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn classifies_token_endpoint_errors() {
+        assert_eq!(
+            refresh_error_code(r#"{"error": "invalid_grant", "error_description": "x"}"#),
+            Some("invalid_grant")
+        );
+        assert_eq!(
+            refresh_error_code(r#"{"error": {"type": "invalid_scope"}}"#),
+            Some("invalid_scope")
+        );
+        assert_eq!(refresh_error_code(r#"{"error": "server_error"}"#), None);
+        assert_eq!(refresh_error_code("<html>"), None);
+    }
+
+    #[test]
+    fn same_email_in_two_organizations_is_two_accounts() {
+        let personal = parse_profile_identity(&serde_json::json!({
+            "account": {"uuid": "acc", "email": "me@example.com"},
+            "organization": {"uuid": "org-personal", "name": "Personal"}
+        }))
+        .unwrap();
+        let team = parse_profile_identity(&serde_json::json!({
+            "account": {"uuid": "acc", "email": "me@example.com"},
+            "organization": {"uuid": "org-team", "name": "Team"}
+        }))
+        .unwrap();
+        assert_ne!(personal.id, team.id);
+    }
+
+    #[test]
+    fn ambient_login_is_never_refreshed_but_named_managed_dirs_are() {
+        let ambient = CredentialSource::resolve(&AccountContext::unnamed());
+        assert!(!ambient.owned);
+
+        let foreign = AccountContext {
+            name: Some("work".to_string()),
+            settings: serde_json::json!({"config_dir": "/opt/somewhere/claude"}),
+        };
+        let source = CredentialSource::resolve(&foreign);
+        assert!(!source.owned);
+        assert_eq!(
+            source.credentials,
+            PathBuf::from("/opt/somewhere/claude/.credentials.json")
+        );
+
+        let opted_in = AccountContext {
+            name: Some("work".to_string()),
+            settings: serde_json::json!({"config_dir": "/opt/somewhere/claude", "refresh": true}),
+        };
+        assert!(CredentialSource::resolve(&opted_in).owned);
     }
 
     #[test]

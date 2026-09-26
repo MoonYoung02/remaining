@@ -146,12 +146,25 @@ pub struct QuotaWindow {
     pub is_synthetic: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountIdentity {
+    /// Opaque provider-side identifier (account plus organization).
+    pub id: String,
+    pub email: Option<String>,
+    pub organization: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderResult {
     pub provider: ProviderId,
     pub name: String,
     /// Configured account label when a provider kind has multiple accounts.
     pub account: Option<String>,
+    /// Stable per-account key (`claude`, `claude:team`) that UIs can store.
+    pub key: Option<String>,
+    /// Who the credentials belong to, when the provider can tell. Used to
+    /// merge two configured sources that resolve to the same account.
+    pub identity: Option<AccountIdentity>,
     pub status: ProviderStatus,
     pub error: Option<String>,
     pub plan: Option<String>,
@@ -170,6 +183,8 @@ impl ProviderResult {
             provider: id,
             name: id.display_name().to_string(),
             account: None,
+            key: None,
+            identity: None,
             status: ProviderStatus::AuthRequired,
             error: Some("No credentials found".into()),
             plan: None,
@@ -187,6 +202,8 @@ impl ProviderResult {
             provider: id,
             name: id.display_name().to_string(),
             account: None,
+            key: None,
+            identity: None,
             status: ProviderStatus::NetworkError,
             error: Some(msg.into()),
             plan: None,
@@ -204,6 +221,8 @@ impl ProviderResult {
             provider: id,
             name: id.display_name().to_string(),
             account: None,
+            key: None,
+            identity: None,
             status: ProviderStatus::Unavailable,
             error: Some(msg.into()),
             plan: None,

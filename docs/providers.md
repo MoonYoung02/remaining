@@ -110,9 +110,15 @@ Each provider kind defaults to one implicit account — the same credential disc
 
 Provider entries accept three forms:
 
-- `{ "accounts": [...] }` or a bare `[...]` list — one entry per account
+- `{ "accounts": [...] }` or a bare `[...]` list — one entry per account; add `"include_default": true` to also check the provider's own login (e.g. `~/.claude`) first
 - `{ ...settings }` — a single account (the original form)
 - an absent provider key — the implicit default account, unchanged from before
 
-Every account accepts a `name` (shown as `Provider (name)` and in JSON `account`) plus provider-specific overrides. Supported keys: `credentials_file`/`auth_file` (codex, claude, antigravity, devin), `api_key`/`api_key_env`/`api_key_file` (zai, minimax, opencode), `organization_id`/`project_id`/`quota_url`/`api_host` (zai), `session_cookie`/`cookie_header`/`session_file` (ollama), `cookie_header`/`workspace_id`/`config_file` (opencode), `plan` (minimax), `ls_address` (antigravity), and `token`/`token_env`/`credentials_file`/`config_file`/`api_server_url`/`org_id` (devin). Settings take precedence over environment variables and default files.
+Every account accepts a `name` (shown as `Provider (name)`, in JSON `account`, and as the stable JSON `key` `provider:name`) plus provider-specific overrides. A provider with an entry in the config is checked by default. Supported keys: `config_dir` (claude: a `CLAUDE_CONFIG_DIR`), `refresh` (claude: `true` lets `remaining` refresh a login outside its own account dirs), `credentials_file`/`auth_file` (codex, claude, antigravity, devin), `api_key`/`api_key_env`/`api_key_file` (zai, minimax, opencode), `organization_id`/`project_id`/`quota_url`/`api_host` (zai), `session_cookie`/`cookie_header`/`session_file` (ollama), `cookie_header`/`workspace_id`/`config_file` (opencode), `plan` (minimax), `ls_address` (antigravity), and `token`/`token_env`/`credentials_file`/`config_file`/`api_server_url`/`org_id` (devin). Settings take precedence over environment variables and default files.
+
+### Claude accounts
+
+`remaining account add claude` signs in through `claude auth login` with a fresh `CLAUDE_CONFIG_DIR` under `~/.local/share/remaining/accounts/claude/<name>` (override the base with `$REMAINING_DATA_DIR`) and records `{ "name", "config_dir" }` in the config. The account is identified by the account and organization UUIDs in that dir's `.claude.json` (falling back to `/api/oauth/profile`), so the same email in a personal and a Team organization counts as two accounts, and the default `~/.claude` login is merged into the named account it matches.
+
+Token refresh follows ownership. Logins inside `remaining`'s account dirs are refreshed here, serialized by a lock file beside `.credentials.json`, with rotated refresh tokens written back. Claude Code's own login and any other `config_dir` are only read; when their access token expires, run `claude` once. `remaining account list` shows how long each refresh token stays valid.
 

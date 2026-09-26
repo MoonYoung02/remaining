@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Added the Devin provider: Devin CLI session credentials (`~/.local/share/devin/credentials.toml`, `DEVIN_API_TOKEN`) query the account service for daily and weekly quota percentages, credit balances, and the on-demand balance.
+- Added `remaining account add|list|login|remove` for any number of Claude accounts: each signs in once into its own `CLAUDE_CONFIG_DIR`, gets a `claude-<name>` launcher, and is refreshed by `remaining`; Claude Code's own login is read-only and merged with the matching account by account/organization UUID.
+- Added a stable per-account `key` to JSON output; the GNOME extension selects and pins accounts by key, shows the account in panel labels, refreshes when the account config changes, and has an Add account button.
+- Switched Claude token refresh to the current OAuth endpoint and scope-preserving request, recording refresh-token expiry.
 - Added named multi-account support per provider kind via `~/.config/remaining/config.json` (`providers.<kind>.accounts` or a bare list), with per-account credential overrides and an `account` label in JSON output.
 - Added JSON snapshot schema v2 with explicit unknown-usage semantics.
 - Added provider parsers and regression fixtures for six providers.

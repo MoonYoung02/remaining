@@ -118,6 +118,8 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
         credits: vec![],
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -391,10 +393,7 @@ fn local_midnight_ms(date: chrono::NaiveDate) -> i64 {
         )
 }
 
-fn resolve_web_config(
-    account: &AccountContext,
-    allow_browser_cookies: bool,
-) -> Option<WebConfig> {
+fn resolve_web_config(account: &AccountContext, allow_browser_cookies: bool) -> Option<WebConfig> {
     let config = read_config_json(account);
     let configured_workspace = account
         .setting_str(&["workspace_id", "workspaceId"])
@@ -694,6 +693,8 @@ fn local_database_result(id: ProviderId) -> Option<ProviderResult> {
         credits: vec![],
         metrics,
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     })
 }
@@ -919,6 +920,8 @@ fn parse_usage_data(
             credits: vec![],
             metrics: vec![],
             account: None,
+            key: None,
+            identity: None,
             fetched_at: chrono::Local::now(),
         };
     }
@@ -980,6 +983,8 @@ fn parse_usage_data(
         credits: vec![],
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }

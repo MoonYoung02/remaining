@@ -27,22 +27,34 @@ AI 서비스의 남은 사용량을 터미널과 GNOME 상단 바에서 확인�
 
 Codex, Z.ai, Ollama Cloud, OpenCode Go, Antigravity, Devin이 기본으로 켜져 있습니다. 로그인 정보가 없거나 서비스가 응답을 거부하면 해당 서비스는 `auth_required`로 표시됩니다. 목록에 있다고 해서 해당 서비스를 구독하고 있다고 판단하지는 않습니다.
 
-각 서비스는 기본적으로 계정 하나를 확인합니다. 같은 종류의 계정을 여러 개 보려면 `~/.config/remaining/config.json`에 나열하세요:
+### Claude 계정 여러 개
+
+계정마다 한 번만 로그인하면 그 뒤로는 `remaining`이 로그인을 알아서 유지합니다.
+
+```sh
+remaining account add claude              # 브라우저에서 Claude 로그인 창이 열립니다
+remaining account add claude --name team  # 이름을 직접 정할 때
+remaining account list
+remaining account login claude team       # 로그인이 끊겼을 때만
+remaining account remove claude team
+```
+
+계정마다 `~/.local/share/remaining/accounts/claude/<이름>`에 Claude Code 설정 폴더(`CLAUDE_CONFIG_DIR`)가 따로 생깁니다. 이 폴더는 `~/.claude`의 `settings.json`, 스킬, 에이전트, 플러그인을 같이 씁니다. 그 계정으로 Claude Code를 실행하는 `claude-<이름>` 명령도 `~/.local/bin`에 만들어집니다. Claude Code 자체 로그인(`~/.claude`)도 계속 표시되며, 추가한 계정 중 하나와 같으면 하나로 합쳐집니다. 이 로그인은 읽기만 하고 갱신하지 않으므로 실행 중인 `claude` 세션이 로그아웃되지 않습니다. GNOME 확장에서는 설정 → Accounts의 **Add** 버튼으로 추가할 수 있습니다.
+
+다른 서비스는 기본적으로 계정 하나를 확인합니다. 같은 종류의 계정을 여러 개 보려면 `~/.config/remaining/config.json`에 나열하세요.
 
 ```json
 {
   "providers": {
-    "claude": {
-      "accounts": [
-        { "name": "personal" },
-        { "name": "work", "credentials_file": "~/claude-work/.credentials.json" }
-      ]
-    }
+    "zai": [
+      { "name": "team-a", "api_key_env": "ZAI_TEAM_A_KEY" },
+      { "name": "team-b", "api_key_file": "~/.api-zai-team-b" }
+    ]
   }
 }
 ```
 
-이름 붙은 계정은 표에 `Claude (work)`처럼 표시되고 JSON에는 `account` 필드가 붙습니다. 서비스별 설정 키는 [provider 문서](docs/providers.md)를 참고하세요.
+이름 붙은 계정은 표에 `Z.ai (team-a)`처럼 표시되고, JSON에는 `account`와 고정 키 `key`(`zai:team-a`)가 붙습니다. 서비스별 설정 키는 [provider 문서](docs/providers.md)를 참고하세요.
 
 ## 설치하기
 

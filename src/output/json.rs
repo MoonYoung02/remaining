@@ -122,6 +122,7 @@ fn results_json(results: &[ProviderResult]) -> Value {
                 "provider": r.provider.as_str(),
                 "name": r.name,
                 "account": r.account,
+                "key": r.key.clone().unwrap_or_else(|| r.provider.as_str().to_string()),
                 "status": status_str(&r.status),
                 "plan": r.plan,
                 "source": source.as_str(),
@@ -174,6 +175,8 @@ mod tests {
             credits: vec![],
             metrics: vec![],
             account: None,
+            key: None,
+            identity: None,
             fetched_at: chrono::Local::now(),
         };
 
@@ -234,6 +237,8 @@ mod tests {
                 source_label: None,
             }],
             account: None,
+            key: None,
+            identity: None,
             fetched_at: chrono::Local::now(),
         };
         let mut results = vec![

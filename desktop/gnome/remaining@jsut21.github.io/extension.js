@@ -28,6 +28,14 @@ const PROVIDER_OPTIONS = [
 ];
 const PROVIDER_ORDER = PROVIDER_OPTIONS.map(provider => provider.id);
 const DEFAULT_PROVIDER_IDS = ['codex', 'zai', 'ollama', 'opencode-go', 'antigravity'];
+// Providers whose extra accounts `remaining account add` can sign in.
+const ACCOUNT_PROVIDERS = [{id: 'claude', name: 'Claude'}];
+const TERMINALS = [
+    ['ptyxis', '--'],
+    ['gnome-terminal', '--'],
+    ['kgx', '-e'],
+    ['x-terminal-emulator', '-e'],
+];
 
 function findRemainingBinary() {
     const fromPath = GLib.find_program_in_path('remaining');
@@ -300,6 +308,39 @@ function providerDisplayName(provider) {
     return provider.name ?? provider.provider ?? 'Usage';
 }
 
+// Stable per-account key (`claude`, `claude:team`); older CLIs only send `provider`.
+function providerKey(provider) {
+    return provider?.key ?? provider?.provider ?? null;
+}
+
+// Short account tag for tight spots: an email shows its local part only.
+function accountTag(provider) {
+    const account = provider?.account;
+    if (!account)
+        return null;
+    return account.includes('@') ? account.split('@')[0] : account;
+}
+
+// Panel-sized name that still tells accounts of one provider apart.
+function panelName(provider) {
+    const tag = accountTag(provider);
+    const base = providerBaseName(provider);
+    return tag ? `${base}·${tag}` : base;
+}
+
+function configFilePath() {
+    return GLib.build_filenamev([GLib.get_user_config_dir(), 'remaining', 'config.json']);
+}
+
+function findTerminal() {
+    for (const [program, separator] of TERMINALS) {
+        const path = GLib.find_program_in_path(program);
+        if (path)
+            return [path, separator];
+    }
+    return null;
+}
+
 function providerBaseName(provider) {
     const name = providerDisplayName(provider);
     const account = provider?.account;
@@ -379,7 +420,7 @@ function staleText(fetchedAt) {
 
 function summaryText(provider) {
     if (!provider || provider.error)
-        return `${providerDisplayName(provider)} ?`;
+        return `${provider ? panelName(provider) : providerDisplayName(provider)} ?`;
     const five = windowByType(provider, '5h');
     const daily = windowByType(provider, 'daily');
     const weekly = windowByType(provider, 'weekly');
@@ -391,14 +432,21 @@ function summaryText(provider) {
     if (weekly)
         parts.push(`W ${percentText(remainingPercent(weekly))}`);
     if (parts.length > 0)
-        return `${providerDisplayName(provider)} ${parts.join(' | ')}`;
+        return `${panelName(provider)} ${parts.join(' | ')}`;
     const first = provider.windows?.[0];
-    return `${providerDisplayName(provider)} ${percentText(remainingPercent(first))}`;
+    return `${panelName(provider)} ${percentText(remainingPercent(first))}`;
 }
 
-function activeProvider(data, providerId = null) {
-    return data.find(provider => provider.provider === providerId) ??
+// Looks up an account key; a bare provider id (older settings) matches that
+// provider's first account.
+function activeProvider(data, key = null) {
+    return data.find(provider => providerKey(provider) === key) ??
+        data.find(provider => provider.provider === key) ??
         data.find(provider => provider.provider === 'codex') ?? data[0] ?? null;
+}
+
+function keyProvider(key) {
+    return typeof key === 'string' ? key.split(':')[0] : null;
 }
 
 function orderedProviders(data) {
@@ -542,6 +590,10 @@ class RemainingIndicator extends PanelMenu.Button {
         this._panelProviderId = this._settings?.get_string('panel-provider') || 'codex';
         this._selectedProviderId = this._panelProviderId;
         this._ensureProviderSelection();
+        this._configMonitor = null;
+        this._configChangedId = 0;
+        this._configRefreshId = 0;
+        this._watchAccountConfig();
 
         this._panelBox = new St.BoxLayout({
             style_class: 'remaining-panel-button',
@@ -613,6 +665,17 @@ class RemainingIndicator extends PanelMenu.Button {
             this._renderIdleId = 0;
         }
         this._clearRefreshWatchdog();
+        if (this._configRefreshId) {
+            GLib.Source.remove(this._configRefreshId);
+            this._configRefreshId = 0;
+        }
+        if (this._configMonitor) {
+            if (this._configChangedId)
+                this._configMonitor.disconnect(this._configChangedId);
+            this._configMonitor.cancel();
+            this._configMonitor = null;
+            this._configChangedId = 0;
+        }
         if (this._menuSignalId) {
             this.menu.disconnect(this._menuSignalId);
             this._menuSignalId = 0;
@@ -624,6 +687,55 @@ class RemainingIndicator extends PanelMenu.Button {
         this._meter = null;
         this._label = null;
         this._settings = null;
+    }
+
+    // Accounts added or removed with `remaining account` show up without
+    // waiting for the next periodic refresh.
+    _watchAccountConfig() {
+        try {
+            const file = Gio.File.new_for_path(configFilePath());
+            const parent = file.get_parent();
+            if (parent && !parent.query_exists(null))
+                parent.make_directory_with_parents(null);
+            this._configMonitor = file.monitor_file(Gio.FileMonitorFlags.NONE, null);
+            this._configChangedId = this._configMonitor.connect('changed', () => {
+                if (this._configRefreshId)
+                    GLib.Source.remove(this._configRefreshId);
+                this._configRefreshId = GLib.timeout_add_seconds(
+                    GLib.PRIORITY_DEFAULT_IDLE, 2, () => {
+                        this._configRefreshId = 0;
+                        this._restartRefresh();
+                        return GLib.SOURCE_REMOVE;
+                    });
+            });
+        } catch (error) {
+            console.warn('Remaining could not watch the account config: ' + error.message);
+        }
+    }
+
+    _addAccount(providerId) {
+        const terminal = findTerminal();
+        if (!this._remaining || !terminal) {
+            Main.notify('Remaining', !terminal
+                ? 'No terminal found. Run: remaining account add ' + providerId
+                : 'remaining executable not found');
+            return;
+        }
+        if (!this._enabledProviderIds.includes(providerId))
+            this._setProviderEnabled(providerId, true);
+        const [program, separator] = terminal;
+        const script = '"$0" account add "$1"; status=$?; echo; ' +
+            'if [ $status -eq 0 ]; then echo "Done. You can close this window."; fi; ' +
+            'printf "Press Enter to close. "; read _';
+        try {
+            Gio.Subprocess.new(
+                [program, separator, 'sh', '-c', script, this._remaining, providerId],
+                Gio.SubprocessFlags.NONE
+            );
+            this.menu.close();
+        } catch (error) {
+            Main.notify('Remaining', 'Could not open a terminal: ' + error.message);
+        }
     }
 
     _clearRefreshWatchdog() {
@@ -809,12 +921,15 @@ class RemainingIndicator extends PanelMenu.Button {
         if (this._data.length === 0)
             return;
 
-        const ids = new Set(this._data.map(provider => provider.provider));
-        if (!ids.has(this._panelProviderId)) {
-            this._panelProviderId = activeProvider(this._data)?.provider;
+        const keys = new Set(this._data.map(providerKey));
+        if (!keys.has(this._panelProviderId)) {
+            // Keeps a pin on a provider (older settings) or on an account that
+            // was renamed on its provider's first account.
+            this._panelProviderId =
+                providerKey(activeProvider(this._data, this._panelProviderId));
             this._storePanelProvider();
         }
-        if (!ids.has(this._selectedProviderId))
+        if (!keys.has(this._selectedProviderId))
             this._selectedProviderId = this._panelProviderId;
     }
 
@@ -857,11 +972,11 @@ class RemainingIndicator extends PanelMenu.Button {
         const enabledIds = new Set(this._enabledProviderIds);
         this._data = this._data.filter(provider => enabledIds.has(provider.provider));
         this._expandedSections.clear();
-        if (!enabledIds.has(this._panelProviderId)) {
+        if (!enabledIds.has(keyProvider(this._panelProviderId))) {
             this._panelProviderId = this._enabledProviderIds[0];
             this._storePanelProvider();
         }
-        if (!enabledIds.has(this._selectedProviderId))
+        if (!enabledIds.has(keyProvider(this._selectedProviderId)))
             this._selectedProviderId = this._panelProviderId;
         this._renderPanel();
         this._restartRefresh();
@@ -909,7 +1024,7 @@ class RemainingIndicator extends PanelMenu.Button {
         if (this._expandedSections.has(key)) {
             this._expandedSections.delete(key);
         } else {
-            const providerPrefix = key.split(':')[0] + ':';
+            const providerPrefix = key.split('|')[0] + '|';
             for (const expanded of [...this._expandedSections]) {
                 if (expanded.startsWith(providerPrefix))
                     this._expandedSections.delete(expanded);
@@ -944,10 +1059,9 @@ class RemainingIndicator extends PanelMenu.Button {
                 if (percent === null || percent === undefined)
                     continue;
                 const key = [
-                    provider.provider,
-                    provider.account ?? '',
+                    providerKey(provider),
                     window.label ?? window.type,
-                ].join(':');
+                ].join('|');
                 const previous = this._healthHistory.get(key);
                 next.set(key, percent);
                 if (previous === undefined || !this._notifyQuota)
@@ -967,7 +1081,7 @@ class RemainingIndicator extends PanelMenu.Button {
     _panelLabel(provider) {
         switch (this._panelLabelFormat) {
         case 'compact':
-            return `${providerBaseName(provider)} ${percentText(remainingPercent(providerHealthWindow(provider)))}`;
+            return `${panelName(provider)} ${percentText(remainingPercent(providerHealthWindow(provider)))}`;
         case 'reset': {
             const reset = nextResetShort(provider);
             const summary = summaryText(provider);
@@ -989,7 +1103,7 @@ class RemainingIndicator extends PanelMenu.Button {
                 toneForRemaining(percent),
         }));
         item.add_child(new St.Label({
-            text: `${providerBaseName(provider)} ${percentText(percent)}`,
+            text: `${panelName(provider)} ${percentText(percent)}`,
             style_class: 'remaining-panel-item-label',
             y_align: Clutter.ActorAlign.CENTER,
         }));
@@ -1267,6 +1381,30 @@ class RemainingIndicator extends PanelMenu.Button {
             style_class: 'remaining-divider remaining-settings-divider',
             x_expand: true,
         }));
+        content.add_child(textLabel('Accounts', 'remaining-settings-section-title'));
+
+        const accounts = new St.BoxLayout({
+            vertical: true,
+            style_class: 'remaining-settings-list',
+            x_expand: true,
+        });
+        for (const option of ACCOUNT_PROVIDERS) {
+            const shown = this._data.filter(provider => provider.provider === option.id);
+            const names = shown.map(provider => accountTag(provider) ?? 'default');
+            accounts.add_child(this._settingsActionRow({
+                title: option.name + ' accounts',
+                subtitle: names.length > 0
+                    ? names.join(', ')
+                    : 'Sign in once per account; logins stay fresh',
+                label: 'Add',
+                onActivate: () => this._addAccount(option.id),
+            }));
+        }
+        content.add_child(accounts);
+        content.add_child(new St.Widget({
+            style_class: 'remaining-divider remaining-settings-divider',
+            x_expand: true,
+        }));
         content.add_child(textLabel('Panel', 'remaining-settings-section-title'));
 
         const panel = new St.BoxLayout({
@@ -1415,6 +1553,33 @@ class RemainingIndicator extends PanelMenu.Button {
         return row;
     }
 
+    _settingsActionRow({title, subtitle, label, onActivate}) {
+        const row = new St.BoxLayout({
+            style_class: 'remaining-settings-option-row',
+            x_expand: true,
+        });
+        const copy = new St.BoxLayout({
+            vertical: true,
+            style_class: 'remaining-settings-row-copy',
+            x_expand: true,
+        });
+        copy.add_child(textLabel(title, 'remaining-settings-row-title', {x_expand: true}));
+        copy.add_child(textLabel(subtitle, 'remaining-settings-row-subtitle', {x_expand: true}));
+        row.add_child(copy);
+
+        const button = new St.Button({
+            style_class: 'remaining-segment remaining-segment-active',
+            label,
+            can_focus: true,
+            track_hover: true,
+            y_align: Clutter.ActorAlign.CENTER,
+            accessible_name: title + ': ' + label,
+        });
+        button.connect('clicked', () => onActivate());
+        row.add_child(button);
+        return row;
+    }
+
     _settingsToggleRow({title, subtitle, active, onToggle}) {
         const button = new St.Button({
             style_class: 'remaining-settings-row',
@@ -1497,8 +1662,9 @@ class RemainingIndicator extends PanelMenu.Button {
     }
 
     _providerSummaryCard(provider) {
-        const selected = provider.provider === this._selectedProviderId;
-        const pinned = provider.provider === this._panelProviderId;
+        const key = providerKey(provider);
+        const selected = key === this._selectedProviderId;
+        const pinned = key === this._panelProviderId;
         const classes = ['remaining-provider-summary-card'];
         if (selected)
             classes.push('remaining-provider-summary-card-selected');
@@ -1542,7 +1708,7 @@ class RemainingIndicator extends PanelMenu.Button {
         });
         selectHeader.set_child(identity);
         selectHeader.connect('clicked', () =>
-            this._selectProvider(provider.provider));
+            this._selectProvider(key));
         header.add_child(selectHeader);
 
         const pin = new St.Button({
@@ -1557,7 +1723,7 @@ class RemainingIndicator extends PanelMenu.Button {
             icon_name: 'view-pin-symbolic',
             style_class: 'remaining-pin-icon',
         }));
-        pin.connect('clicked', () => this._pinProvider(provider.provider));
+        pin.connect('clicked', () => this._pinProvider(key));
         header.add_child(pin);
         card.add_child(header);
 
@@ -1584,7 +1750,7 @@ class RemainingIndicator extends PanelMenu.Button {
         }
         metricsButton.set_child(metrics);
         metricsButton.connect('clicked', () =>
-            this._selectProvider(provider.provider));
+            this._selectProvider(key));
         card.add_child(metricsButton);
         return card;
     }
@@ -1808,10 +1974,10 @@ class RemainingIndicator extends PanelMenu.Button {
 
     _windowGroupPanel(provider, group) {
         const key = [
-            provider.provider,
+            providerKey(provider),
             'windows',
             group.key,
-        ].join(':');
+        ].join('|');
         const summary = group.windows.map(item =>
             item.label + ' ' + percentText(remainingPercent(item.window))
         ).join(' · ');
@@ -1837,7 +2003,7 @@ class RemainingIndicator extends PanelMenu.Button {
             (nextExpiry ? ' · ' + nextExpiry.toLowerCase() : '');
 
         return this._collapsiblePanel({
-            key: provider.provider + ':credits',
+            key: providerKey(provider) + '|credits',
             title: 'Full reset credits',
             summary,
             iconName: 'document-properties-symbolic',
@@ -1873,7 +2039,7 @@ class RemainingIndicator extends PanelMenu.Button {
                 : '');
 
         return this._collapsiblePanel({
-            key: provider.provider + ':metrics',
+            key: providerKey(provider) + '|metrics',
             title: 'Tool metrics',
             summary,
             iconName: 'view-list-symbolic',

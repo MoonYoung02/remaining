@@ -12,7 +12,11 @@
       "name": { "type": "string" },
       "account": {
         "type": ["string", "null"],
-        "description": "Configured account label when a provider kind has multiple accounts"
+        "description": "Account label when a provider kind has multiple accounts: the configured name, or the email of the provider's default login"
+      },
+      "key": {
+        "type": "string",
+        "description": "Stable per-account identifier: the provider id for its default login, `provider:name` for a configured account"
       },
       "status": {
         "type": "string",

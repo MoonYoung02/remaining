@@ -118,10 +118,12 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
     },
 ];
 
+/// Default-enabled providers plus any provider with accounts in the config.
 pub fn default_provider_ids() -> Vec<ProviderId> {
+    let configured = accounts::configured_provider_ids();
     PROVIDERS
         .iter()
-        .filter(|provider| provider.default_enabled)
+        .filter(|provider| provider.default_enabled || configured.contains(&provider.id))
         .map(|provider| provider.id)
         .collect()
 }
@@ -164,15 +166,90 @@ pub fn find_by_alias(alias: &str) -> Option<&'static ProviderDescriptor> {
 /// Fetches every configured account of one provider kind. Without a config
 /// file this is exactly one implicit account, matching the original behavior.
 pub async fn fetch_provider(id: ProviderId, options: &FetchOptions) -> Vec<ProviderResult> {
-    let accounts = accounts::for_provider(id);
-    let mut results = Vec::with_capacity(accounts.len());
-    for account in &accounts {
-        let mut result = dispatch_provider(id, options, account).await;
-        result.account = account.name.clone();
-        result.name = account.display_name(id.display_name());
-        results.push(result);
+    let handles: Vec<_> = accounts::for_provider(id)
+        .into_iter()
+        .map(|account| {
+            let options = options.clone();
+            let name = account.name.clone();
+            (
+                name,
+                tokio::spawn(async move { dispatch_provider(id, &options, &account).await }),
+            )
+        })
+        .collect();
+
+    let mut results = Vec::with_capacity(handles.len());
+    for (name, handle) in handles {
+        let result = match handle.await {
+            Ok(result) => result,
+            Err(_) => ProviderResult::unavailable(id, "internal error (task failed)"),
+        };
+        results.push((name, result));
     }
-    results
+    label_account_results(id, results)
+}
+
+/// Assigns names and keys, and merges sources that resolve to one account.
+///
+/// The unnamed default login (e.g. `~/.claude`) often is one of the named
+/// accounts; when identities match, the named entry wins so that the account
+/// shows up once under the name the user chose.
+fn label_account_results(
+    id: ProviderId,
+    results: Vec<(Option<String>, ProviderResult)>,
+) -> Vec<ProviderResult> {
+    let mut kept: Vec<(Option<String>, ProviderResult)> = Vec::with_capacity(results.len());
+    for (name, result) in results {
+        let duplicate = result.identity.as_ref().and_then(|identity| {
+            kept.iter()
+                .position(|(_, other)| other.identity.as_ref().is_some_and(|o| o.id == identity.id))
+        });
+        match duplicate {
+            Some(index) if kept[index].0.is_none() && name.is_some() => {
+                kept[index] = (name, result)
+            }
+            Some(_) => {}
+            None => kept.push((name, result)),
+        }
+    }
+
+    // An unidentified default login that is not signed in is noise next to
+    // named accounts (e.g. `~/.claude` after moving every account to its own
+    // login); on its own it still reports how to sign in.
+    if kept.iter().any(|(name, _)| name.is_some()) {
+        kept.retain(|(name, result)| {
+            name.is_some()
+                || result.identity.is_some()
+                || result.status == crate::engine::snapshot::ProviderStatus::Available
+        });
+    }
+
+    let several = kept.len() > 1;
+    kept.into_iter()
+        .map(|(name, mut result)| {
+            let label = name.clone().or_else(|| {
+                // Tell the default login apart from named accounts by email.
+                several
+                    .then(|| {
+                        result
+                            .identity
+                            .as_ref()
+                            .and_then(|identity| identity.email.clone())
+                    })
+                    .flatten()
+            });
+            result.name = match &label {
+                Some(label) => format!("{} ({})", id.display_name(), label),
+                None => id.display_name().to_string(),
+            };
+            result.key = Some(match &name {
+                Some(name) => format!("{}:{}", id.as_str(), name),
+                None => id.as_str().to_string(),
+            });
+            result.account = label;
+            result
+        })
+        .collect()
 }
 
 async fn dispatch_provider(
@@ -210,6 +287,69 @@ mod tests {
     fn aliases_do_not_duplicate_provider_fetches() {
         let specs = vec!["codex".to_string(), "chatgpt".to_string()];
         assert_eq!(provider_ids_from_specs(&specs), vec![ProviderId::Codex]);
+    }
+
+    fn identified(id: &str) -> ProviderResult {
+        let mut result = ProviderResult::unavailable(ProviderId::Claude, "x");
+        result.identity = Some(crate::engine::snapshot::AccountIdentity {
+            id: id.to_string(),
+            email: Some(format!("{id}@example.com")),
+            organization: None,
+        });
+        result
+    }
+
+    #[test]
+    fn default_login_matching_a_named_account_is_shown_once() {
+        let results = label_account_results(
+            ProviderId::Claude,
+            vec![
+                (None, identified("a")),
+                (Some("team".into()), identified("b")),
+                (Some("personal".into()), identified("a")),
+            ],
+        );
+        let keys: Vec<_> = results.iter().map(|r| r.key.clone().unwrap()).collect();
+        assert_eq!(keys, vec!["claude:personal", "claude:team"]);
+        assert_eq!(results[0].name, "Claude (personal)");
+    }
+
+    #[test]
+    fn unmatched_default_login_is_labeled_by_email_among_several() {
+        let results = label_account_results(
+            ProviderId::Claude,
+            vec![
+                (None, identified("a")),
+                (Some("team".into()), identified("b")),
+            ],
+        );
+        assert_eq!(results[0].key.as_deref(), Some("claude"));
+        assert_eq!(results[0].account.as_deref(), Some("a@example.com"));
+        assert_eq!(results[0].name, "Claude (a@example.com)");
+    }
+
+    #[test]
+    fn signed_out_default_login_is_hidden_next_to_named_accounts() {
+        let signed_out = ProviderResult::auth_required(ProviderId::Claude);
+        let results = label_account_results(
+            ProviderId::Claude,
+            vec![
+                (None, signed_out.clone()),
+                (Some("team".into()), identified("b")),
+            ],
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].key.as_deref(), Some("claude:team"));
+
+        let alone = label_account_results(ProviderId::Claude, vec![(None, signed_out)]);
+        assert_eq!(alone.len(), 1);
+    }
+
+    #[test]
+    fn single_default_login_keeps_the_plain_name() {
+        let results = label_account_results(ProviderId::Claude, vec![(None, identified("a"))]);
+        assert_eq!(results[0].name, "Claude");
+        assert_eq!(results[0].account, None);
     }
 
     #[test]

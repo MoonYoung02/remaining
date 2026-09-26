@@ -47,6 +47,8 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
                 credits: vec![],
                 metrics: vec![],
                 account: None,
+                key: None,
+                identity: None,
                 fetched_at: chrono::Local::now(),
             };
         }
@@ -66,6 +68,8 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
                 credits: vec![],
                 metrics: vec![],
                 account: None,
+                key: None,
+                identity: None,
                 fetched_at: chrono::Local::now(),
             };
         }
@@ -111,6 +115,8 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
             credits: vec![],
             metrics: vec![],
             account: None,
+            key: None,
+            identity: None,
             fetched_at: chrono::Local::now(),
         };
     }
@@ -159,6 +165,8 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
                 credits: vec![],
                 metrics: vec![],
                 account: None,
+                key: None,
+                identity: None,
                 fetched_at: chrono::Local::now(),
             };
         }
@@ -212,6 +220,8 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
         credits,
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }

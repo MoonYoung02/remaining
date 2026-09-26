@@ -24,6 +24,8 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
                 credits: vec![],
                 metrics: vec![],
                 account: None,
+                key: None,
+                identity: None,
                 fetched_at: chrono::Local::now(),
             };
         }
@@ -242,6 +244,8 @@ fn auth_required_result(id: ProviderId, source_label: String) -> ProviderResult 
         credits: vec![],
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -353,6 +357,8 @@ fn parse_ollama_settings(html: &str, id: ProviderId, source_label: String) -> Pr
             credits: vec![],
             metrics: vec![],
             account: None,
+            key: None,
+            identity: None,
             fetched_at: chrono::Local::now(),
         };
     }
@@ -369,6 +375,8 @@ fn parse_ollama_settings(html: &str, id: ProviderId, source_label: String) -> Pr
         credits: vec![],
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }

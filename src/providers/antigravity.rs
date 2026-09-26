@@ -59,7 +59,9 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
         provider: id,
         name: "Antigravity".to_string(),
         status: ProviderStatus::AuthRequired,
-        error: Some("No active Antigravity session found. Run `agy` or open Antigravity.".to_string()),
+        error: Some(
+            "No active Antigravity session found. Run `agy` or open Antigravity.".to_string(),
+        ),
         plan: None,
         source: Some(FetchSource::Cli),
         source_label: Some("~/.gemini/antigravity-cli".to_string()),
@@ -67,6 +69,8 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
         credits: vec![],
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -268,8 +272,11 @@ pub fn parse_quota_summary(
                         .and_then(Value::as_f64)
                         .map(|f| f.clamp(0.0, 1.0));
 
-                    let used_percent = remaining_fraction.map(|frac| ((1.0 - frac) * 100.0).clamp(0.0, 100.0));
-                    let remaining = remaining_fraction.map(|frac| (frac * 100.0).round() as i64).unwrap_or(0);
+                    let used_percent =
+                        remaining_fraction.map(|frac| ((1.0 - frac) * 100.0).clamp(0.0, 100.0));
+                    let remaining = remaining_fraction
+                        .map(|frac| (frac * 100.0).round() as i64)
+                        .unwrap_or(0);
 
                     let reset_time_str = bucket
                         .get("resetTime")
@@ -310,6 +317,8 @@ pub fn parse_quota_summary(
         credits: vec![],
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }

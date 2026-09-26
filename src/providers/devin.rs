@@ -154,7 +154,10 @@ fn resolve_credentials(account: &AccountContext) -> Option<DevinCredentials> {
 
     // An explicit credentials_file outranks the shared environment token so
     // named accounts can hold distinct sessions.
-    if account.setting(&["credentials_file", "auth_file"]).is_some() {
+    if account
+        .setting(&["credentials_file", "auth_file"])
+        .is_some()
+    {
         if let Some(credentials) = resolve_credentials_file(account, config_org_id.clone()) {
             return Some(credentials);
         }
@@ -192,7 +195,10 @@ fn resolve_credentials_file(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())?;
     let api_server_url = resolve_server_url(account, table.get("api_server_url").cloned());
-    let source_label = if account.setting(&["credentials_file", "auth_file"]).is_some() {
+    let source_label = if account
+        .setting(&["credentials_file", "auth_file"])
+        .is_some()
+    {
         "configured credentials_file"
     } else {
         "~/.local/share/devin/credentials.toml"
@@ -202,9 +208,7 @@ fn resolve_credentials_file(
         token,
         api_server_url,
         source_label: source_label.to_string(),
-        org_id: account
-            .setting_str(&["org_id", "orgId"])
-            .or(config_org_id),
+        org_id: account.setting_str(&["org_id", "orgId"]).or(config_org_id),
     })
 }
 
@@ -285,13 +289,19 @@ fn parse_user_status(body: &Value, credentials: &DevinCredentials) -> ProviderRe
 
     // Self-serve Devin plans enforce daily and weekly quota percentages.
     let hide_weekly = plan_info
-        .and_then(|info| info.get("hideWeeklyQuota").or_else(|| info.get("hide_weekly_quota")))
+        .and_then(|info| {
+            info.get("hideWeeklyQuota")
+                .or_else(|| info.get("hide_weekly_quota"))
+        })
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
     if let Some(window) = quota_window(
         plan_status,
-        &["dailyQuotaRemainingPercent", "daily_quota_remaining_percent"],
+        &[
+            "dailyQuotaRemainingPercent",
+            "daily_quota_remaining_percent",
+        ],
         &["dailyQuotaResetAtUnix", "daily_quota_reset_at_unix"],
         "Daily",
         WindowType::Daily,
@@ -301,7 +311,10 @@ fn parse_user_status(body: &Value, credentials: &DevinCredentials) -> ProviderRe
     if !hide_weekly {
         if let Some(window) = quota_window(
             plan_status,
-            &["weeklyQuotaRemainingPercent", "weekly_quota_remaining_percent"],
+            &[
+                "weeklyQuotaRemainingPercent",
+                "weekly_quota_remaining_percent",
+            ],
             &["weeklyQuotaResetAtUnix", "weekly_quota_reset_at_unix"],
             "Weekly",
             WindowType::Weekly,
@@ -329,6 +342,8 @@ fn parse_user_status(body: &Value, credentials: &DevinCredentials) -> ProviderRe
         credits,
         metrics,
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -377,17 +392,27 @@ fn plan_credits(plan_status: &Value, plan_info: Option<&Value>) -> Vec<CreditBal
 
     push(
         "Prompt credits",
-        first_i64(plan_status, &["availablePromptCredits", "available_prompt_credits"]),
-        plan_info.and_then(|info| first_i64(info, &["monthlyPromptCredits", "monthly_prompt_credits"])),
+        first_i64(
+            plan_status,
+            &["availablePromptCredits", "available_prompt_credits"],
+        ),
+        plan_info
+            .and_then(|info| first_i64(info, &["monthlyPromptCredits", "monthly_prompt_credits"])),
     );
     push(
         "Flow credits",
-        first_i64(plan_status, &["availableFlowCredits", "available_flow_credits"]),
+        first_i64(
+            plan_status,
+            &["availableFlowCredits", "available_flow_credits"],
+        ),
         plan_info.and_then(|info| first_i64(info, &["monthlyFlowCredits", "monthly_flow_credits"])),
     );
     push(
         "Flex credits",
-        first_i64(plan_status, &["availableFlexCredits", "available_flex_credits"]),
+        first_i64(
+            plan_status,
+            &["availableFlexCredits", "available_flex_credits"],
+        ),
         plan_info.and_then(|info| {
             first_i64(
                 info,
@@ -500,6 +525,8 @@ fn auth_result(
         credits: vec![],
         metrics: vec![],
         account: None,
+        key: None,
+        identity: None,
         fetched_at: chrono::Local::now(),
     }
 }

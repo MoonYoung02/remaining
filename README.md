@@ -28,22 +28,34 @@ AI quota usage from the terminal and the GNOME top bar.
 
 Codex, Z.ai, Ollama Cloud, OpenCode Go, Antigravity, and Devin are enabled by default. A provider without valid credentials is reported as `auth_required`; selecting a provider does not imply that you have an active subscription.
 
-Each provider kind checks one account by default. To watch several accounts of the same kind, list them in `~/.config/remaining/config.json`:
+### Multiple Claude accounts
+
+Sign in once per account; `remaining` keeps each login fresh from then on:
+
+```sh
+remaining account add claude              # opens the Claude login in a browser
+remaining account add claude --name team  # pick the name yourself
+remaining account list
+remaining account login claude team       # only if a login was revoked
+remaining account remove claude team
+```
+
+Each account gets its own Claude Code config dir under `~/.local/share/remaining/accounts/claude/<name>` (a `CLAUDE_CONFIG_DIR`) that shares `settings.json`, skills, agents and plugins with `~/.claude`, plus a `claude-<name>` launcher in `~/.local/bin` that runs Claude Code as that account. Claude Code's own `~/.claude` login is still shown, merged with the matching account when it is one of them, and is only read, never refreshed, so a running `claude` session is never signed out. The GNOME extension has an **Add** button under Settings → Accounts.
+
+Other provider kinds check one account by default. To watch several accounts of one kind, list them in `~/.config/remaining/config.json`:
 
 ```json
 {
   "providers": {
-    "claude": {
-      "accounts": [
-        { "name": "personal" },
-        { "name": "work", "credentials_file": "~/claude-work/.credentials.json" }
-      ]
-    }
+    "zai": [
+      { "name": "team-a", "api_key_env": "ZAI_TEAM_A_KEY" },
+      { "name": "team-b", "api_key_file": "~/.api-zai-team-b" }
+    ]
   }
 }
 ```
 
-Named accounts appear as `Claude (work)` in the table and carry an `account` label in JSON. See [provider details](docs/providers.md) for the full account settings per provider.
+Named accounts appear as `Z.ai (team-a)` in the table and carry `account` and a stable `key` (`zai:team-a`) in JSON. See [provider details](docs/providers.md) for the full account settings per provider.
 
 ## Quick start
 

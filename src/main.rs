@@ -1,3 +1,4 @@
+mod account_cmd;
 mod cli;
 mod engine;
 mod output;

@@ -2,7 +2,7 @@ use crate::engine::FetchOptions;
 use crate::engine::registry;
 use crate::engine::snapshot::{ProviderResult, WindowType};
 use crate::output;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -14,6 +14,9 @@ use std::time::Duration;
     after_help = "Exit codes:\n  0  at least one provider is available\n  1  no provider is available\n  2  usage error (unknown provider, invalid flags)\n  130  interrupted with Ctrl+C during --watch"
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     #[arg(long, help = "Output in JSON format")]
     json: bool,
 
@@ -72,8 +75,21 @@ pub struct Cli {
     list_providers: bool,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Manage multiple accounts per provider
+    Account {
+        #[command(subcommand)]
+        action: crate::account_cmd::AccountAction,
+    },
+}
+
 pub async fn run() {
     let cli = Cli::parse();
+
+    if let Some(Command::Account { action }) = cli.command {
+        std::process::exit(crate::account_cmd::run(action));
+    }
 
     if cli.list_providers {
         for provider in registry::PROVIDERS {
