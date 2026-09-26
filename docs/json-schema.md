@@ -11,6 +11,7 @@ The schema lives at `schemas/remaining.schema.json`.
 Important provider fields:
 
 - `provider`: stable provider id.
+- `account`: configured account label, or `null` for the implicit default account.
 - `status`: `available`, `auth_required`, `network_error`, or `unavailable`.
 - `source`: normalized source type.
 - `source_label`: safe label without credentials, endpoint paths, or absolute home paths.

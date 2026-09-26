@@ -5,7 +5,7 @@
 ## Layers
 
 - `src/cli.rs`: command line flags, provider selection, and watch mode.
-- `src/engine`: provider registry, fetch options, dispatch, and shared snapshot types.
+- `src/engine`: provider registry, per-kind account expansion (`~/.config/remaining/config.json`), fetch options, dispatch, and shared snapshot types.
 - `src/providers`: provider-specific authentication, requests, local reads, and parsing.
 - `src/output`: terminal and JSON serialization.
 - `desktop`: thin Linux desktop integrations.

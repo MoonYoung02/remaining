@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+: "${HOME:?HOME is not set}"
+
 UUID="remaining@jsut21.github.io"
-SCHEMA_ID="io.github.jsut21.remaining"
+SCHEMA_ID="org.gnome.shell.extensions.remaining"
 DEST="${HOME}/.local/share/gnome-shell/extensions/${UUID}"
 SCHEMA_DIR="${DEST}/schemas"
 

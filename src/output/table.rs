@@ -1,4 +1,6 @@
-use crate::engine::snapshot::{ProviderResult, ProviderStatus, QuotaWindow};
+use crate::engine::snapshot::{
+    CreditBalance, ProviderResult, ProviderStatus, QuotaWindow, UsageMetric,
+};
 use crate::utils::progress_bar;
 use console::Style;
 
@@ -33,7 +35,8 @@ fn format_reset(window: &QuotaWindow) -> String {
     String::new()
 }
 
-pub fn display_result(result: &ProviderResult, use_color: bool) {
+/// Prints one provider block and returns the number of terminal lines written.
+pub fn display_result(result: &ProviderResult, use_color: bool) -> usize {
     let green = Style::new().green();
     let yellow = Style::new().yellow();
     let red = Style::new().red();
@@ -59,7 +62,10 @@ pub fn display_result(result: &ProviderResult, use_color: bool) {
         .map(|p| format!(" ({})", p))
         .unwrap_or_default();
 
+    let mut lines = 0usize;
+
     println!();
+    lines += 1;
     if use_color {
         println!(
             "  {} {}{}",
@@ -70,6 +76,7 @@ pub fn display_result(result: &ProviderResult, use_color: bool) {
     } else {
         println!("  {} {}{}", status_icon, result.name, plan_str);
     }
+    lines += 1;
 
     if result.status != ProviderStatus::Available {
         if let Some(err) = &result.error {
@@ -78,8 +85,9 @@ pub fn display_result(result: &ProviderResult, use_color: bool) {
             } else {
                 println!("     {}", err);
             }
+            lines += 1;
         }
-        return;
+        return lines;
     }
 
     for window in &result.windows {
@@ -94,6 +102,7 @@ pub fn display_result(result: &ProviderResult, use_color: bool) {
                 "     {:15} [usage unavailable]{}",
                 window.label, reset_display
             );
+            lines += 1;
             continue;
         };
         let pct_label = format_percent(pct);
@@ -135,6 +144,56 @@ pub fn display_result(result: &ProviderResult, use_color: bool) {
                 reset_display,
             );
         }
+        lines += 1;
+    }
+
+    for credit in &result.credits {
+        println!("     {:15} {}", credit.label, credit_value(credit));
+        lines += 1;
+    }
+
+    for metric in &result.metrics {
+        println!("     {:15} {}", metric.label, metric_value(metric));
+        lines += 1;
+    }
+
+    lines
+}
+
+fn credit_value(credit: &CreditBalance) -> String {
+    let remaining = credit
+        .remaining
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let mut value = match credit.total {
+        Some(total) => format!("{} / {} {}", remaining, total, credit.unit.as_str()),
+        None => format!("{} {}", remaining, credit.unit.as_str()),
+    };
+    if let Some(expires) = credit
+        .expires_at_epoch
+        .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
+    {
+        value.push_str(&format!(
+            "  expires {}",
+            expires.with_timezone(&chrono::Local).format("%Y-%m-%d")
+        ));
+    }
+    value
+}
+
+fn metric_value(metric: &UsageMetric) -> String {
+    let mut value = format!("{} {}", trim_float(metric.value), metric.unit.as_str());
+    if let Some(ref period) = metric.period {
+        value.push_str(&format!(" ({})", period));
+    }
+    value
+}
+
+fn trim_float(value: f64) -> String {
+    if (value - value.round()).abs() < 0.005 {
+        format!("{:.0}", value)
+    } else {
+        format!("{:.2}", value)
     }
 }
 

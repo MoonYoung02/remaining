@@ -10,6 +10,9 @@ use std::time::Duration;
 #[command(name = "remaining")]
 #[command(version)]
 #[command(about = "A small CLI and GNOME panel indicator for AI usage quotas.")]
+#[command(
+    after_help = "Exit codes:\n  0  at least one provider is available\n  1  no provider is available\n  2  usage error (unknown provider, invalid flags)\n  130  interrupted with Ctrl+C during --watch"
+)]
 pub struct Cli {
     #[arg(long, help = "Output in JSON format")]
     json: bool,
@@ -31,14 +34,18 @@ pub struct Cli {
     )]
     all: bool,
 
-    // Retained for compatibility with existing scripts.
-    #[arg(long, conflicts_with = "no_browser_cookies", hide = true)]
+    #[arg(
+        long,
+        conflicts_with = "no_browser_cookies",
+        help = "Allow reading cookies from local browser profiles (disabled by default)"
+    )]
     browser_cookies: bool,
 
+    // Retained for compatibility with existing scripts; cookies are already off by default.
     #[arg(
         long,
         conflicts_with = "browser_cookies",
-        help = "Disable reading cookies from local browser profiles"
+        help = "Disable reading cookies from local browser profiles (this is the default)"
     )]
     no_browser_cookies: bool,
 
@@ -94,8 +101,13 @@ pub async fn run() {
         return;
     }
 
-    let unknown = cli
+    let provider_specs = cli
         .provider
+        .iter()
+        .filter(|spec| !spec.trim().is_empty())
+        .cloned()
+        .collect::<Vec<_>>();
+    let unknown = provider_specs
         .iter()
         .filter(|spec| registry::find_by_alias(spec).is_none())
         .cloned()
@@ -112,7 +124,7 @@ pub async fn run() {
     let providers = if cli.all {
         registry::all_provider_ids()
     } else {
-        registry::provider_ids_from_specs(&cli.provider)
+        registry::provider_ids_from_specs(&provider_specs)
     };
     if providers.is_empty() {
         eprintln!(
@@ -132,9 +144,10 @@ pub async fn run() {
     if let Some(interval) = cli.watch {
         let shutdown = tokio::signal::ctrl_c();
         tokio::pin!(shutdown);
+        let redraw = terminal_redraw_supported(use_color);
 
         loop {
-            if !cli.json {
+            if !cli.json && redraw {
                 print!("\x1B[2J\x1B[H");
             }
             tokio::select! {
@@ -156,36 +169,45 @@ pub async fn run() {
                 _ = tokio::time::sleep(Duration::from_secs(interval.get())) => {}
             }
         }
+        // Interrupted with Ctrl+C.
+        std::process::exit(130);
     } else {
-        run_once(&providers, use_color, cli.json, cli.pretty, &options).await;
+        let any_available = run_once(&providers, use_color, cli.json, cli.pretty, &options).await;
+        if !any_available {
+            std::process::exit(1);
+        }
     }
 }
 
+/// Fetches and prints the results once. Returns whether any provider is available.
 async fn run_once(
     providers: &[crate::engine::snapshot::ProviderId],
     use_color: bool,
     json: bool,
     pretty: bool,
     options: &FetchOptions,
-) {
-    if json {
+) -> bool {
+    let results = if json {
         let results = crate::engine::fetch_all(providers, options).await;
         output::json::json_print_results(&results, pretty);
+        results
     } else {
-        let results = fetch_with_terminal_progress(providers, options, use_color).await;
+        let results = fetch_provider_results(providers, options).await;
         for result in &results {
             output::table::display_result(result, use_color);
         }
         println!();
-    }
+        results
+    };
+    results
+        .iter()
+        .any(|result| result.status == crate::engine::snapshot::ProviderStatus::Available)
 }
 
-async fn fetch_with_terminal_progress(
+async fn fetch_provider_results(
     providers: &[crate::engine::snapshot::ProviderId],
     options: &FetchOptions,
-    use_color: bool,
 ) -> Vec<ProviderResult> {
-    let interactive = console::user_attended();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let total = providers.len();
 
@@ -201,42 +223,18 @@ async fn fetch_with_terminal_progress(
 
     let mut results: Vec<ProviderResult> = Vec::new();
 
-    if interactive {
-        let mut printed_lines = 0usize;
-        while results.len() < total {
-            match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
-                Ok(Some(result)) => {
-                    results.push(result);
-                    results.sort_by_key(|result| result.name.clone());
-                    if printed_lines > 0 {
-                        print!("\x1B[{printed_lines}A\x1B[J");
-                    }
-                    for result in &results {
-                        output::table::display_result(result, use_color);
-                    }
-                    let pending = total - results.len();
-                    for _ in 0..pending {
-                        println!("\n  Loading...");
-                    }
-                    printed_lines = results
-                        .iter()
-                        .map(|result| 2 + result.windows.len())
-                        .sum::<usize>()
-                        + pending * 2;
-                }
-                Ok(None) => break,
-                Err(_) => {}
+    // Collect all provider responses before rendering. Incremental ANSI
+    // redraws can be ignored or partially interpreted by terminals, leaving
+    // early Ollama/Codex headers duplicated in the final output. A provider
+    // kind with multiple configured accounts yields one result per account.
+    let mut received = 0usize;
+    while received < total {
+        match rx.recv().await {
+            Some(mut provider_results) => {
+                received += 1;
+                results.append(&mut provider_results);
             }
-        }
-        if printed_lines > 0 {
-            print!("\x1B[{printed_lines}A\x1B[J");
-        }
-    } else {
-        while results.len() < total {
-            match rx.recv().await {
-                Some(result) => results.push(result),
-                None => break,
-            }
+            None => break,
         }
     }
 
@@ -244,13 +242,21 @@ async fn fetch_with_terminal_progress(
     results
 }
 
+fn terminal_redraw_supported(use_color: bool) -> bool {
+    if !use_color || std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    !matches!(std::env::var("TERM").ok().as_deref(), Some("dumb"))
+}
+
 fn browser_cookie_access(cli: &Cli) -> bool {
-    cli.browser_cookies || !cli.no_browser_cookies
+    cli.browser_cookies && !cli.no_browser_cookies
 }
 
 fn window_type_label(window_type: &WindowType) -> &'static str {
     match window_type {
         WindowType::FiveHours => "5h",
+        WindowType::Daily => "daily",
         WindowType::Weekly => "weekly",
         WindowType::Monthly => "monthly",
         WindowType::Other => "other",
@@ -280,9 +286,9 @@ mod tests {
     }
 
     #[test]
-    fn browser_cookie_access_defaults_on_and_can_be_disabled() {
+    fn browser_cookie_access_defaults_off_and_requires_opt_in() {
         let default = Cli::try_parse_from(["remaining"]).unwrap();
-        assert!(browser_cookie_access(&default));
+        assert!(!browser_cookie_access(&default));
 
         let explicit = Cli::try_parse_from(["remaining", "--browser-cookies"]).unwrap();
         assert!(browser_cookie_access(&explicit));
@@ -294,5 +300,10 @@ mod tests {
             Cli::try_parse_from(["remaining", "--browser-cookies", "--no-browser-cookies"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn no_color_disables_ansi_progress_redraw() {
+        assert!(!terminal_redraw_supported(false));
     }
 }

@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod registry;
 pub mod snapshot;
 
@@ -40,10 +41,17 @@ pub async fn fetch_all(
         .collect();
 
     let mut results = Vec::new();
-    for handle in handles {
+    for (provider, handle) in providers.iter().copied().zip(handles) {
         match handle.await {
-            Ok(result) => results.push(result),
-            Err(error) => eprintln!("Error fetching provider: {error}"),
+            // One provider kind can yield several account results.
+            Ok(mut provider_results) => results.append(&mut provider_results),
+            Err(error) => {
+                eprintln!("Error fetching provider: {error}");
+                results.push(ProviderResult::unavailable(
+                    provider,
+                    "internal error (task failed)",
+                ));
+            }
         }
     }
     results.sort_by_key(|result| result.name.clone());

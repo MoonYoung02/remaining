@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.remaining"
+          path="/org/gnome/shell/extensions/remaining/">
+    <key name="panel-provider" type="s">
+      <default>'codex'</default>
+      <summary>Provider shown in the top panel</summary>
+      <description>Provider identifier used for the compact top-panel summary.</description>
+    </key>
+    <key name="enabled-providers" type="as">
+      <default>['codex', 'zai', 'ollama', 'opencode-go', 'antigravity']</default>
+      <summary>Providers checked by the extension</summary>
+      <description>Provider identifiers passed to the remaining CLI.</description>
+    </key>
+    <key name="allow-browser-cookies" type="b">
+      <default>false</default>
+      <summary>Allow local browser cookie access</summary>
+      <description>Allow the CLI to read supported cookies from local browser profiles.</description>
+    </key>
+    <key name="allow-custom-endpoints" type="b">
+      <default>false</default>
+      <summary>Allow custom provider endpoints</summary>
+      <description>Allow credentials to be sent to non-official HTTPS endpoints.</description>
+    </key>
+    <key name="panel-mode" type="s">
+      <default>'pinned'</default>
+      <summary>What the top panel shows</summary>
+      <description>One of 'pinned' (the provider pinned below), 'all' (every enabled provider), or 'worst' (whichever provider has the least quota left).</description>
+    </key>
+    <key name="panel-label-format" type="s">
+      <default>'detailed'</default>
+      <summary>Panel label format</summary>
+      <description>One of 'detailed' (per-window percentages), 'compact' (worst window only), or 'reset' (percentages plus next reset countdown).</description>
+    </key>
+    <key name="panel-status-badge" type="b">
+      <default>true</default>
+      <summary>Warn in the panel when a provider needs attention</summary>
+      <description>Show a badge in the top panel when any enabled provider reports auth_required, network_error, or unavailable.</description>
+    </key>
+    <key name="sort-worst-first" type="b">
+      <default>false</default>
+      <summary>Sort provider cards by least quota left</summary>
+      <description>When enabled, provider cards in the menu are ordered by lowest remaining quota instead of the fixed provider order.</description>
+    </key>
+    <key name="notify-quota" type="b">
+      <default>true</default>
+      <summary>Notify on critical quota and resets</summary>
+      <description>Send a notification when a provider's remaining quota drops to a critical level or a window resets.</description>
+    </key>
+  </schema>
+</schemalist>

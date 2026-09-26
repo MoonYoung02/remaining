@@ -4,8 +4,8 @@
   "description": "AI quota usage in the GNOME top bar",
   "url": "https://github.com/jsut21/remaining",
   "shell-version": [
-    "46"
+    "46",
+    "50"
   ],
-  "settings-schema": "io.github.jsut21.remaining",
-  "version": 12
+  "settings-schema": "org.gnome.shell.extensions.remaining"
 }

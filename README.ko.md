@@ -17,12 +17,32 @@ AI 서비스의 남은 사용량을 터미널과 GNOME 상단 바에서 확인�
 | 서비스 | 확인하는 곳 | 가져오는 정보 |
 | --- | --- | --- |
 | Codex | ChatGPT 사용량 API | 5시간, 주간, 모델별 한도, 리셋 크레딧 |
+| Claude | Claude Code OAuth 사용량 API | 구독 플랜, 5시간, 주간, 모델별 한도, 추가 사용액 |
 | Z.ai | Z.ai quota API | 5시간, 주간, 월간 도구 |
 | Ollama Cloud | Ollama 웹 세션 | 5시간 또는 시간 단위 세션, 주간 |
-| OpenCode Go | Workspace API 또는 로컬 기록 | 추정 세션, 주간, 월간 |
+| OpenCode Go | Go Usage API (`opencode-go` 키) | 5시간, 주간, 월간; 로컬 기록은 추정치 |
 | MiniMax | Token/Coding Plan API | 5시간, 주간 |
+| Antigravity | Language Server / CloudCode API | Gemini 및 3P 모델 5시간, 주간 한도 |
+| Devin | Devin 계정 서비스(Devin CLI 세션) | 일간, 주간, 크레딧 잔량, 온디맨드 잔액 |
 
-Codex, Z.ai, Ollama Cloud가 기본으로 켜져 있습니다. 로그인 정보가 없거나 서비스가 응답을 거부하면 해당 서비스는 `auth_required`로 표시됩니다. 목록에 있다고 해서 해당 서비스를 구독하고 있다고 판단하지는 않습니다.
+Codex, Z.ai, Ollama Cloud, OpenCode Go, Antigravity, Devin이 기본으로 켜져 있습니다. 로그인 정보가 없거나 서비스가 응답을 거부하면 해당 서비스는 `auth_required`로 표시됩니다. 목록에 있다고 해서 해당 서비스를 구독하고 있다고 판단하지는 않습니다.
+
+각 서비스는 기본적으로 계정 하나를 확인합니다. 같은 종류의 계정을 여러 개 보려면 `~/.config/remaining/config.json`에 나열하세요:
+
+```json
+{
+  "providers": {
+    "claude": {
+      "accounts": [
+        { "name": "personal" },
+        { "name": "work", "credentials_file": "~/claude-work/.credentials.json" }
+      ]
+    }
+  }
+}
+```
+
+이름 붙은 계정은 표에 `Claude (work)`처럼 표시되고 JSON에는 `account` 필드가 붙습니다. 서비스별 설정 키는 [provider 문서](docs/providers.md)를 참고하세요.
 
 ## 설치하기
 
@@ -73,10 +93,10 @@ remaining --list-providers
 remaining --watch 300
 ```
 
-브라우저 쿠키는 기본적으로 사용합니다. Ollama Cloud처럼 웹 세션이 필요한 서비스를 조회하지 않으려면 명시적으로 끌 수 있습니다.
+브라우저 쿠키는 기본적으로 사용하지 않습니다. Ollama Cloud처럼 웹 세션이 필요한 서비스를 조회하려면 명시적으로 켜야 합니다.
 
 ```sh
-remaining --no-browser-cookies
+remaining --browser-cookies
 ```
 
 사용자 지정 endpoint는 공식 HTTPS 도메인으로 제한되어 있습니다. 목적지를 신뢰하는 경우에만 예외를 허용합니다.
@@ -94,7 +114,7 @@ remaining --provider zai --allow-custom-endpoints
 - 환경 변수와 서비스별 로컬 인증 파일을 사용할 수 있습니다.
 - 터미널 및 JSON 출력에 인증 정보를 넣지 않습니다.
 - 일반 HTTP와 인증 정보가 URL에 포함된 endpoint는 거부합니다.
-- 브라우저 쿠키 사용을 막으려면 `--no-browser-cookies`를 사용합니다.
+- 브라우저 쿠키는 기본적으로 사용하지 않으며, `--browser-cookies`를 지정해야 사용합니다.
 
 추가 서비스를 켜기 전에 [provider별 인증 방식](docs/providers.md)을 확인하십시오. 버그를 제보할 때 인증 파일이나 가공하지 않은 민감한 출력을 첨부하지 마십시오.
 
@@ -104,7 +124,7 @@ remaining --provider zai --allow-custom-endpoints
 
 사용량을 확인할 수 없는 경우 임의로 100% 남았다고 표시하지 않고 `null`로 반환합니다. JSON 결과의 형식은 [schemas/remaining.schema.json](schemas/remaining.schema.json)에 정의되어 있습니다.
 
-이 프로젝트는 아직 초기 단계이며, OpenAI, Z.ai, Ollama, OpenCode 또는 MiniMax와 관련이 없는 비공식 도구입니다.
+이 프로젝트는 아직 초기 단계이며, OpenAI, Anthropic, Z.ai, Ollama, OpenCode 또는 MiniMax와 관련이 없는 비공식 도구입니다.
 
 구현과 provider 관련 문서는 [docs](docs/)에 있습니다.
 

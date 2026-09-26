@@ -8,6 +8,18 @@ Reads `~/.codex/auth.json`, refreshes OAuth credentials after eight days when a 
 
 The auth file can be updated during token refresh. Replacement is staged with user-only permissions.
 
+## Claude
+
+Reads Claude Code OAuth credentials from `~/.claude/.credentials.json` and calls Anthropic's OAuth usage endpoint. Reports the subscription type, 5-hour and weekly windows, model-scoped weekly limits, and extra-usage spending when present.
+
+The credential must include the `user:profile` scope. Expired or rejected credentials are not rewritten by `remaining`; run `claude` to refresh the login or `claude setup-token` when the scope is missing.
+
+Claude is optional rather than default-enabled. Select it with:
+
+```sh
+remaining --provider claude
+```
+
 ## Z.ai
 
 Credential priority:
@@ -28,26 +40,79 @@ Credential priority:
 
 - `OLLAMA_COOKIE_HEADER` or `OLLAMA_SESSION_COOKIE`
 - `~/.config/ollama-usage/session`
-- Firefox cookies for `ollama.com`, unless `--no-browser-cookies` is used
+- Firefox cookies for `ollama.com`, only when `--browser-cookies` is passed
 
 Chunked session cookies are sent together. The provider parses plan, session or hourly usage, weekly usage, and reset times. Only a response labeled `Session usage` is mapped to a 5-hour window; an hourly response remains an unspecified-duration lane.
 
 ## OpenCode Go
 
-Remote sources are attempted before the local fallback:
+The server-side Go Usage API is attempted first:
 
-1. Workspace quota API, with one POST fallback.
-2. Workspace page at `https://opencode.ai/workspace/{workspace}/go`.
-3. Local SQLite history at `~/.local/share/opencode/opencode.db`.
+1. `GET https://opencode.ai/zen/go/v1/usage` with `OPENCODE_GO_API_KEY`, `OPENCODE_API_KEY`, `apiKey` in the quota config, or the `opencode-go` entry in `~/.local/share/opencode/auth.json`.
+2. Authenticated workspace page at `https://opencode.ai/workspace/{workspace}/go` as a compatibility fallback.
+3. Local SQLite history at `~/.local/share/opencode/opencode.db` only when no remote credential is configured.
 
-Workspace and cookie inputs include environment variables and `~/.config/opencode-quota/opencode-go.json`. Chrome cookie decryption is attempted unless `--no-browser-cookies` is used.
+Workspace and cookie inputs include environment variables and `~/.config/opencode-quota/opencode-go.json`. Firefox and Chrome cookie access is attempted only when `--browser-cookies` is passed; a browser-imported cookie resolves its workspace rather than reusing a cached workspace from another login.
 
-The local reader counts only assistant messages whose `providerID` is `opencode-go`. It maps cost to estimate windows based on the service's current limits; these windows are marked synthetic and are not presented as provider-reported quota.
+The Usage API reports server-side rolling, weekly, and monthly windows. If it and the workspace fallback cannot produce windows, the provider is unavailable instead of silently showing a stale local value. The local reader counts only assistant messages whose `providerID` is `opencode-go`; it maps cost to estimate windows based on the service's current limits, and these windows are marked synthetic rather than provider-reported quota.
 
 ## MiniMax
 
-Credential priority includes MiniMax API key environment variables, `~/.api-minimax`, and the MiniMax entry in OpenCode auth. Manual cookie headers can be supplied with `MINIMAX_COOKIE_HEADER` or `MINIMAX_COOKIE`. Firefox profile scanning is skipped when `--no-browser-cookies` is used.
+Credential priority includes MiniMax API key environment variables, `~/.api-minimax`, and the MiniMax entry in OpenCode auth. Manual cookie headers can be supplied with `MINIMAX_COOKIE_HEADER` or `MINIMAX_COOKIE`. Firefox profile scanning happens only when `--browser-cookies` is passed.
 
 The provider tries the current Token Plan API, the legacy Coding Plan API, and the China API after a global credential rejection. Endpoint overrides include `MINIMAX_CODING_PLAN_URL`, `MINIMAX_WEB_REMAINS_URL`, `MINIMAX_REMAINS_URL`, and `MINIMAX_HOST`.
 
 By default, credentials are sent only to HTTPS hosts under `minimax.io` or `minimaxi.com`. Other HTTPS endpoints require `--allow-custom-endpoints`; plain HTTP and URLs containing credentials are always rejected.
+
+## Antigravity
+
+Antigravity reports quota for Google Gemini models and third-party models (Claude and GPT) orchestrated through Google Antigravity.
+
+Discovery priority:
+
+1. `ANTIGRAVITY_LS_ADDRESS` environment variable
+2. Local Antigravity CLI Language Server (discovered via `~/.gemini/antigravity-cli/log/cli-*.log`)
+3. Antigravity IDE Language Server (discovered via `~/.config/Antigravity/logs/*/ls-main.log`)
+4. Standalone Google CloudCode API with OAuth access token in `~/.gemini/oauth_creds.json`
+
+Reports 5-hour rolling sprint windows, weekly baseline caps, and reset timestamps per model group (Gemini Models, Claude and GPT models).
+
+## Devin
+
+Reads the Devin CLI session token (`windsurf_api_key`) and `api_server_url` from `~/.local/share/devin/credentials.toml`, and `org_id` from `~/.config/devin/config.json`. A token can also come from `DEVIN_API_TOKEN`, `DEVIN_SESSION_TOKEN`, or `DEVIN_API_KEY`.
+
+The provider calls the Devin account service (`SeatManagementService/GetUserStatus`, Connect-RPC over HTTPS) and reports the self-serve **daily** and **weekly** quota percentages with their reset times, prompt/flow/flex credit balances when the plan meters them (`-1` means unlimited and is not shown), and the on-demand overage balance as a USD metric.
+
+## Multiple accounts
+
+Each provider kind defaults to one implicit account — the same credential discovery described above. To query several accounts of one kind, name them in `~/.config/remaining/config.json` (or point `$REMAINING_CONFIG` at another file):
+
+```json
+{
+  "providers": {
+    "claude": {
+      "accounts": [
+        { "name": "personal" },
+        { "name": "work", "credentials_file": "~/claude-work/.credentials.json" }
+      ]
+    },
+    "devin": [
+      { "name": "main" },
+      { "name": "client", "credentials_file": "~/devin-client/credentials.toml", "config_file": "~/devin-client/config.json" }
+    ],
+    "zai": [
+      { "name": "team-a", "api_key_env": "ZAI_TEAM_A_KEY" },
+      { "name": "team-b", "api_key_file": "~/.api-zai-team-b" }
+    ]
+  }
+}
+```
+
+Provider entries accept three forms:
+
+- `{ "accounts": [...] }` or a bare `[...]` list — one entry per account
+- `{ ...settings }` — a single account (the original form)
+- an absent provider key — the implicit default account, unchanged from before
+
+Every account accepts a `name` (shown as `Provider (name)` and in JSON `account`) plus provider-specific overrides. Supported keys: `credentials_file`/`auth_file` (codex, claude, antigravity, devin), `api_key`/`api_key_env`/`api_key_file` (zai, minimax, opencode), `organization_id`/`project_id`/`quota_url`/`api_host` (zai), `session_cookie`/`cookie_header`/`session_file` (ollama), `cookie_header`/`workspace_id`/`config_file` (opencode), `plan` (minimax), `ls_address` (antigravity), and `token`/`token_env`/`credentials_file`/`config_file`/`api_server_url`/`org_id` (devin). Settings take precedence over environment variables and default files.
+

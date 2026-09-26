@@ -1,9 +1,10 @@
 use crate::engine::FetchOptions;
+use crate::engine::accounts::AccountContext;
 use crate::engine::snapshot::{
     CreditBalance, FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaUnit, QuotaWindow,
     WindowType,
 };
-use crate::utils::{network_error_message, read_home_file};
+use crate::utils::network_error_message;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -15,12 +16,24 @@ const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_RESET_CREDITS_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 
-pub async fn fetch(options: &FetchOptions) -> ProviderResult {
+pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
     let timeout = &options.timeout;
     let id = ProviderId::Codex;
 
-    let auth_content = match read_home_file(".codex/auth.json") {
-        Some(c) => c,
+    // A configured account may point at another Codex auth file
+    // (`{"auth_file": "~/other/auth.json"}`); the default stays ~/.codex.
+    let custom_auth = account.setting_path(&["auth_file", "credentials_file"]);
+    let auth_label = if custom_auth.is_some() {
+        "configured auth_file"
+    } else {
+        "~/.codex/auth.json"
+    };
+    let auth_path = match custom_auth {
+        Some(path) => Some(path),
+        None => crate::utils::find_home_file(".codex/auth.json"),
+    };
+    let auth_path = match auth_path {
+        Some(path) => path,
         None => {
             return ProviderResult {
                 provider: id,
@@ -33,6 +46,26 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
                 windows: vec![],
                 credits: vec![],
                 metrics: vec![],
+                account: None,
+                fetched_at: chrono::Local::now(),
+            };
+        }
+    };
+    let auth_content = match std::fs::read_to_string(&auth_path) {
+        Ok(c) => c,
+        Err(_) => {
+            return ProviderResult {
+                provider: id,
+                name: "Codex".to_string(),
+                status: ProviderStatus::AuthRequired,
+                error: Some("Could not read Codex auth file".to_string()),
+                plan: None,
+                source: Some(FetchSource::OAuthApi),
+                source_label: Some(auth_label.to_string()),
+                windows: vec![],
+                credits: vec![],
+                metrics: vec![],
+                account: None,
                 fetched_at: chrono::Local::now(),
             };
         }
@@ -41,12 +74,12 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
     let mut auth: serde_json::Value = match serde_json::from_str(&auth_content) {
         Ok(v) => v,
         Err(e) => {
-            return ProviderResult::unavailable(id, format!("Invalid ~/.codex/auth.json: {}", e));
+            return ProviderResult::unavailable(id, format!("Invalid Codex auth file: {}", e));
         }
     };
     let client = reqwest::Client::new();
     if let Ok(Some(refreshed)) =
-        refresh_codex_auth_if_needed(&client, &auth, &auth_content, timeout).await
+        refresh_codex_auth_if_needed(&client, &auth, &auth_content, &auth_path, timeout).await
     {
         auth = refreshed;
     }
@@ -77,6 +110,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
             windows: vec![],
             credits: vec![],
             metrics: vec![],
+            account: None,
             fetched_at: chrono::Local::now(),
         };
     }
@@ -124,6 +158,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
                 windows: vec![],
                 credits: vec![],
                 metrics: vec![],
+                account: None,
                 fetched_at: chrono::Local::now(),
             };
         }
@@ -146,18 +181,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
     let mut windows = Vec::new();
 
     if let Some(rate_limit) = body.get("rate_limit") {
-        if let Some(window) = rate_limit
-            .get("primary_window")
-            .and_then(|primary| codex_window_from_snapshot(primary, "5h", WindowType::FiveHours))
-        {
-            windows.push(window);
-        }
-
-        if let Some(window) = rate_limit.get("secondary_window").and_then(|secondary| {
-            codex_window_from_snapshot(secondary, "Weekly", WindowType::Weekly)
-        }) {
-            windows.push(window);
-        }
+        append_codex_base_windows(&mut windows, rate_limit);
     }
 
     if let Some(limits) = body
@@ -187,6 +211,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
         windows,
         credits,
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -195,6 +220,7 @@ async fn refresh_codex_auth_if_needed(
     client: &reqwest::Client,
     auth: &serde_json::Value,
     original_content: &str,
+    path: &std::path::Path,
     timeout: &Arc<Duration>,
 ) -> Result<Option<serde_json::Value>, String> {
     if !codex_auth_needs_refresh(auth) {
@@ -285,17 +311,14 @@ async fn refresh_codex_auth_if_needed(
     }
     updated["last_refresh"] = serde_json::Value::String(chrono::Utc::now().to_rfc3339());
 
-    let path = dirs::home_dir()
-        .ok_or_else(|| "Could not resolve home directory".to_string())?
-        .join(".codex/auth.json");
-    if let Ok(current) = std::fs::read_to_string(&path) {
+    if let Ok(current) = std::fs::read_to_string(path) {
         if current != original_content {
             return serde_json::from_str(&current)
                 .map(Some)
                 .map_err(|error| format!("Codex auth.json changed during refresh: {}", error));
         }
     }
-    write_private_json(&path, &updated)?;
+    write_private_json(path, &updated)?;
     Ok(Some(updated))
 }
 
@@ -367,6 +390,38 @@ fn codex_window_from_snapshot(
     })
 }
 
+fn append_codex_base_windows(windows: &mut Vec<QuotaWindow>, rate_limit: &serde_json::Value) {
+    for snapshot in [
+        rate_limit
+            .get("primary_window")
+            .or_else(|| rate_limit.get("primaryWindow")),
+        rate_limit
+            .get("secondary_window")
+            .or_else(|| rate_limit.get("secondaryWindow")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let (wtype, label) = codex_window_kind(snapshot);
+        if let Some(window) = codex_window_from_snapshot(snapshot, label, wtype) {
+            windows.push(window);
+        }
+    }
+}
+
+fn codex_window_kind(snapshot: &serde_json::Value) -> (WindowType, &'static str) {
+    let window_secs =
+        first_i64(snapshot, &["limit_window_seconds", "limitWindowSeconds"]).unwrap_or(0);
+
+    if window_secs > 0 && window_secs <= 6 * 60 * 60 {
+        (WindowType::FiveHours, "5h")
+    } else if (6 * 24 * 60 * 60..=8 * 24 * 60 * 60).contains(&window_secs) {
+        (WindowType::Weekly, "Weekly")
+    } else {
+        (WindowType::Other, "Limit")
+    }
+}
+
 fn append_codex_additional_windows(
     windows: &mut Vec<QuotaWindow>,
     seen: &mut HashSet<(WindowType, String)>,
@@ -394,23 +449,21 @@ fn append_codex_additional_windows(
             .get("secondary_window")
             .or_else(|| rate_limit.get("secondaryWindow"));
         if is_spark {
-            for (snapshot, fallback) in [(primary, None), (secondary, Some(WindowType::Weekly))] {
-                if let Some(window) =
-                    snapshot.and_then(|value| codex_additional_window(value, &label_text, fallback))
-                {
+            for snapshot in [primary, secondary].into_iter().flatten() {
+                if let Some(window) = codex_additional_window(snapshot, &label_text) {
                     push_unique_window(windows, seen, window);
                 }
             }
         } else if let Some(window) = primary
             .or(secondary)
-            .and_then(|value| codex_additional_window(value, &label_text, None))
+            .and_then(|value| codex_additional_window(value, &label_text))
         {
             push_unique_window(windows, seen, window);
         }
         return;
     }
 
-    if let Some(window) = codex_additional_window(limit, &label_text, None) {
+    if let Some(window) = codex_additional_window(limit, &label_text) {
         push_unique_window(windows, seen, window);
     }
 }
@@ -425,24 +478,13 @@ fn push_unique_window(
     }
 }
 
-fn codex_additional_window(
-    snapshot: &serde_json::Value,
-    label_text: &str,
-    fallback_type: Option<WindowType>,
-) -> Option<QuotaWindow> {
-    let window_secs =
-        first_i64(snapshot, &["limit_window_seconds", "limitWindowSeconds"]).unwrap_or(0);
-    let (wtype, label) =
-        if matches!(fallback_type, Some(WindowType::Weekly)) || window_secs >= 6 * 24 * 60 * 60 {
-            (WindowType::Weekly, format!("Weekly ({label_text})"))
-        } else if window_secs > 0 && window_secs <= 6 * 60 * 60 {
-            (WindowType::FiveHours, format!("5h ({label_text})"))
-        } else {
-            (
-                fallback_type.unwrap_or(WindowType::Other),
-                label_text.to_string(),
-            )
-        };
+fn codex_additional_window(snapshot: &serde_json::Value, label_text: &str) -> Option<QuotaWindow> {
+    let (wtype, prefix) = codex_window_kind(snapshot);
+    let label = if matches!(wtype, WindowType::Other) {
+        label_text.to_string()
+    } else {
+        format!("{prefix} ({label_text})")
+    };
     codex_window_from_snapshot(snapshot, &label, wtype)
 }
 
@@ -726,6 +768,45 @@ mod tests {
         assert_eq!(credits[0].remaining, Some(1));
         assert_eq!(credits[0].total, Some(1));
         assert_eq!(credits[0].expires_at_epoch, Some(1785110909));
+    }
+
+    #[test]
+    fn base_window_types_come_from_duration_not_slot() {
+        let rate_limit = serde_json::json!({
+            "primary_window": {
+                "used_percent": 2,
+                "limit_window_seconds": 604800
+            },
+            "secondary_window": {
+                "used_percent": 10,
+                "limit_window_seconds": 18000
+            }
+        });
+        let mut windows = Vec::new();
+
+        append_codex_base_windows(&mut windows, &rate_limit);
+
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].wtype, WindowType::Weekly);
+        assert_eq!(windows[0].label, "Weekly");
+        assert_eq!(windows[1].wtype, WindowType::FiveHours);
+        assert_eq!(windows[1].label, "5h");
+    }
+
+    #[test]
+    fn base_window_without_duration_is_not_guessed() {
+        let rate_limit = serde_json::json!({
+            "primary_window": {
+                "used_percent": 2
+            }
+        });
+        let mut windows = Vec::new();
+
+        append_codex_base_windows(&mut windows, &rate_limit);
+
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].wtype, WindowType::Other);
+        assert_eq!(windows[0].label, "Limit");
     }
 
     #[test]

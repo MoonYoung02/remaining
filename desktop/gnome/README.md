@@ -15,7 +15,7 @@ cargo install --locked --path .
 ./desktop/gnome/install.sh
 ```
 
-The extension is installed as `remaining@jsut21.github.io`. The installer disables and removes the earlier local-development UUID `remainingbar@local`, preserves its pinned panel provider when possible, and queues the new UUID in GNOME's enabled-extension list.
+The extension is installed as `remaining@jsut21.github.io`. The installer disables and removes the earlier local-development UUID `remainingbar@local` and preserves its pinned panel provider when possible. It does not enable the extension itself: log out and back in, then run `gnome-extensions enable remaining@jsut21.github.io`.
 
 Use the settings button in the popup to:
 
@@ -23,7 +23,7 @@ Use the settings button in the popup to:
 - allow supported browser-cookie reads;
 - allow non-official HTTPS endpoints.
 
-Browser cookies are enabled by default and can be disabled in the popup. Custom endpoints remain disabled by default. At least one provider remains enabled.
+Browser cookies and custom endpoints are both disabled by default; browser-cookie reads can be allowed in the popup. At least one provider remains enabled.
 
 GNOME 46 caches loaded extension modules for a login session. Log out and back in after installation or an upgrade. The installer does not live-reload the extension because repeated in-session Shell restarts can leave stale module and actor state.
 

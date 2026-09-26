@@ -629,3 +629,100 @@
   font-size: 10px;
   color: #8f8f8f;
 }
+
+/* Multi-provider panel items */
+
+.remaining-panel-item {
+  spacing: 5px;
+  padding: 0 4px;
+}
+
+.remaining-panel-item-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 4px;
+}
+
+.remaining-panel-item-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f7f7f7;
+}
+
+.remaining-panel-badge {
+  font-size: 11px;
+  font-weight: 800;
+  color: #ffffff;
+  background-color: #ba5c5c;
+  border-radius: 999px;
+  padding: 0 6px;
+  margin-right: 2px;
+}
+
+/* Account chips and secondary text */
+
+.remaining-account-chip {
+  font-size: 9px;
+  font-weight: 600;
+  color: #b8b8b8;
+  border-radius: 999px;
+  padding: 1px 6px;
+  background-color: #313131;
+  margin-top: 2px;
+}
+
+.remaining-provider-summary-reset {
+  font-size: 9px;
+  color: #8f8f8f;
+}
+
+.remaining-detail-stale {
+  font-size: 9px;
+  color: #8f8f8f;
+}
+
+/* Settings option rows with segmented control */
+
+.remaining-settings-option-row {
+  spacing: 16px;
+  padding: 11px 13px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background-color: #2f2f2f;
+}
+
+.remaining-segments {
+  spacing: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background-color: #262626;
+}
+
+.remaining-segment {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 10px;
+  background-color: transparent;
+  color: #a8a8a8;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.remaining-segment:hover {
+  color: #d8d8d8;
+  background-color: rgba(247, 247, 247, 0.06);
+}
+
+.remaining-segment:focus {
+  box-shadow: inset 0 0 0 2px #ef8661;
+}
+
+.remaining-segment-active {
+  background-color: #d34615;
+  color: #ffffff;
+}
+
+.remaining-segment-active:hover {
+  background-color: #e64c17;
+  color: #ffffff;
+}

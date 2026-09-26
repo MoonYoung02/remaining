@@ -1,14 +1,15 @@
 use crate::engine::FetchOptions;
+use crate::engine::accounts::AccountContext;
 use crate::engine::snapshot::{
     FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaWindow, WindowType,
 };
 use crate::utils::{home_dir, network_error_message};
 
-pub async fn fetch(options: &FetchOptions) -> ProviderResult {
+pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
     let timeout = &options.timeout;
     let id = ProviderId::Ollama;
 
-    let cookie = match find_cookie(options.allow_browser_cookies) {
+    let cookie = match find_cookie(account, options.allow_browser_cookies) {
         Some(c) => c,
         None => {
             return ProviderResult {
@@ -22,6 +23,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
                 windows: vec![],
                 credits: vec![],
                 metrics: vec![],
+                account: None,
                 fetched_at: chrono::Local::now(),
             };
         }
@@ -69,7 +71,33 @@ struct CookieHeader {
     source_label: String,
 }
 
-fn find_cookie(allow_browser_cookies: bool) -> Option<CookieHeader> {
+fn find_cookie(account: &AccountContext, allow_browser_cookies: bool) -> Option<CookieHeader> {
+    // Configured account settings first so several Ollama sessions can coexist.
+    if let Some(header) = account.setting_str(&["cookie_header", "cookieHeader"]) {
+        let header = normalize_cookie_header(&header, "__Secure-session");
+        return Some(CookieHeader {
+            header,
+            source_label: "configured cookie_header".to_string(),
+        });
+    }
+    if let Some(value) = account.setting_str(&["session_cookie", "sessionCookie"]) {
+        return Some(CookieHeader {
+            header: normalize_cookie_header(&value, "__Secure-session"),
+            source_label: "configured session_cookie".to_string(),
+        });
+    }
+    if let Some(path) = account.setting_path(&["session_file", "sessionFile"]) {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return Some(CookieHeader {
+                    header: normalize_cookie_header(trimmed, "__Secure-session"),
+                    source_label: "configured session_file".to_string(),
+                });
+            }
+        }
+    }
+
     if let Some(header) = read_env_trim(&["OLLAMA_COOKIE_HEADER", "OLLAMA_COOKIE"]) {
         let header = normalize_cookie_header(&header, "__Secure-session");
         if has_recognized_session_cookie(&header) {
@@ -213,6 +241,7 @@ fn auth_required_result(id: ProviderId, source_label: String) -> ProviderResult 
         windows: vec![],
         credits: vec![],
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -323,6 +352,7 @@ fn parse_ollama_settings(html: &str, id: ProviderId, source_label: String) -> Pr
             windows: vec![],
             credits: vec![],
             metrics: vec![],
+            account: None,
             fetched_at: chrono::Local::now(),
         };
     }
@@ -338,6 +368,7 @@ fn parse_ollama_settings(html: &str, id: ProviderId, source_label: String) -> Pr
         windows,
         credits: vec![],
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
     }
 }

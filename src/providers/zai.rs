@@ -1,4 +1,5 @@
 use crate::engine::FetchOptions;
+use crate::engine::accounts::AccountContext;
 use crate::engine::snapshot::{
     FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaUnit, QuotaWindow, UsageMetric,
     WindowType,
@@ -8,11 +9,11 @@ use crate::utils::{network_error_message, read_home_file};
 const DEFAULT_ZAI_HOST: &str = "api.z.ai";
 const DEFAULT_ZAI_PATH: &str = "/api/monitor/usage/quota/limit";
 
-pub async fn fetch(options: &FetchOptions) -> ProviderResult {
+pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
     let id = ProviderId::Zai;
     let timeout = &options.timeout;
 
-    let config = match resolve_config(options.allow_custom_endpoints) {
+    let config = match resolve_config(options.allow_custom_endpoints, account) {
         Ok(config) => config,
         Err(error) => {
             return ProviderResult {
@@ -26,6 +27,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
                 windows: vec![],
                 credits: vec![],
                 metrics: vec![],
+                account: None,
                 fetched_at: chrono::Local::now(),
             };
         }
@@ -72,6 +74,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
             windows: vec![],
             credits: vec![],
             metrics: vec![],
+            account: None,
             fetched_at: chrono::Local::now(),
         };
     }
@@ -129,9 +132,10 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
 
     token_windows.sort_by_key(|window| match window.wtype {
         WindowType::FiveHours => 0,
-        WindowType::Weekly => 1,
-        WindowType::Monthly => 2,
-        WindowType::Other => 3,
+        WindowType::Daily => 1,
+        WindowType::Weekly => 2,
+        WindowType::Monthly => 3,
+        WindowType::Other => 4,
     });
 
     let mut windows = Vec::new();
@@ -153,6 +157,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
         windows,
         credits: vec![],
         metrics,
+        account: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -308,35 +313,57 @@ struct ZaiConfig {
     project_id: Option<String>,
 }
 
-fn resolve_config(allow_custom_endpoints: bool) -> Result<ZaiConfig, ZaiConfigError> {
-    let api_key = read_env_trim(&["ZAI_API_KEY", "Z_AI_API_KEY", "ZHIPU_API_KEY"])
+fn resolve_config(
+    allow_custom_endpoints: bool,
+    account: &AccountContext,
+) -> Result<ZaiConfig, ZaiConfigError> {
+    // Configured account settings take precedence over environment and files
+    // so several Z.ai accounts can coexist in one config.
+    let api_key = account
+        .setting_str(&["api_key", "apiKey"])
+        .or_else(|| account.setting_env(&["api_key_env", "apiKeyEnv"]))
+        .or_else(|| {
+            account
+                .setting_path(&["api_key_file", "apiKeyFile"])
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .map(|key| key.trim().to_string())
+        })
+        .or_else(|| read_env_trim(&["ZAI_API_KEY", "Z_AI_API_KEY", "ZHIPU_API_KEY"]))
         .or_else(|| read_home_file(".api-zai").map(|s| s.trim().to_string()))
         .or_else(read_opencode_zai_key)
         .filter(|key| !key.is_empty())
         .ok_or_else(|| {
             ZaiConfigError::auth(
-                "No API key found. Set ZAI_API_KEY, Z_AI_API_KEY, ~/.api-zai, or ~/.local/share/opencode/auth.json",
+                "No API key found. Set ZAI_API_KEY, Z_AI_API_KEY, ~/.api-zai, ~/.local/share/opencode/auth.json, or configure an account api_key",
             )
         })?;
 
-    let organization_id = read_env_trim(&[
-        "Z_AI_BIGMODEL_ORGANIZATION",
-        "Z_AI_ORGANIZATION_ID",
-        "ZAI_ORGANIZATION_ID",
-        "BIGMODEL_ORGANIZATION",
-        "BIGMODEL_ORGANIZATION_ID",
-    ]);
-    let project_id = read_env_trim(&[
-        "Z_AI_BIGMODEL_PROJECT",
-        "Z_AI_PROJECT_ID",
-        "Z_AI_WORKSPACE_ID",
-        "ZAI_PROJECT_ID",
-        "BIGMODEL_PROJECT",
-        "BIGMODEL_PROJECT_ID",
-    ]);
+    let organization_id = account
+        .setting_str(&["organization_id", "organizationId"])
+        .or_else(|| {
+            read_env_trim(&[
+                "Z_AI_BIGMODEL_ORGANIZATION",
+                "Z_AI_ORGANIZATION_ID",
+                "ZAI_ORGANIZATION_ID",
+                "BIGMODEL_ORGANIZATION",
+                "BIGMODEL_ORGANIZATION_ID",
+            ])
+        });
+    let project_id = account
+        .setting_str(&["project_id", "projectId"])
+        .or_else(|| {
+            read_env_trim(&[
+                "Z_AI_BIGMODEL_PROJECT",
+                "Z_AI_PROJECT_ID",
+                "Z_AI_WORKSPACE_ID",
+                "ZAI_PROJECT_ID",
+                "BIGMODEL_PROJECT",
+                "BIGMODEL_PROJECT_ID",
+            ])
+        });
     let team_mode = organization_id.is_some() || project_id.is_some();
-    let quota_url =
-        resolve_quota_url(team_mode, allow_custom_endpoints).map_err(ZaiConfigError::invalid)?;
+    let quota_url = resolve_quota_url(team_mode, allow_custom_endpoints, account)
+        .map_err(ZaiConfigError::invalid)?;
     let source_label = reqwest::Url::parse(&quota_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
@@ -351,14 +378,23 @@ fn resolve_config(allow_custom_endpoints: bool) -> Result<ZaiConfig, ZaiConfigEr
     })
 }
 
-fn resolve_quota_url(team_mode: bool, allow_custom_endpoints: bool) -> Result<String, String> {
-    if let Some(url) = read_env_trim(&["Z_AI_QUOTA_URL", "ZAI_QUOTA_URL"]) {
+fn resolve_quota_url(
+    team_mode: bool,
+    allow_custom_endpoints: bool,
+    account: &AccountContext,
+) -> Result<String, String> {
+    let configured_url = account
+        .setting_str(&["quota_url", "quotaUrl"])
+        .or_else(|| read_env_trim(&["Z_AI_QUOTA_URL", "ZAI_QUOTA_URL"]));
+    if let Some(url) = configured_url {
         let mut normalized = normalize_https_url(&url, allow_custom_endpoints)?;
         append_team_query(&mut normalized, team_mode);
         return Ok(normalized);
     }
 
-    let host = read_env_trim(&["Z_AI_API_HOST", "ZAI_API_HOST"])
+    let host = account
+        .setting_str(&["api_host", "apiHost"])
+        .or_else(|| read_env_trim(&["Z_AI_API_HOST", "ZAI_API_HOST"]))
         .unwrap_or_else(|| DEFAULT_ZAI_HOST.to_string());
     let host = normalize_host(&host, allow_custom_endpoints)?;
     let mut url = format!("https://{}{}", host.trim_end_matches('/'), DEFAULT_ZAI_PATH);

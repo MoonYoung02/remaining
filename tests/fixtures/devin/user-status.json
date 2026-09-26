@@ -1,0 +1,35 @@
+{
+  "userStatus": {
+    "pro": true,
+    "teamsTier": "TEAMS_TIER_DEVIN_PRO",
+    "teamStatus": "USER_TEAM_STATUS_APPROVED",
+    "planStatus": {
+      "planInfo": {
+        "teamsTier": "TEAMS_TIER_DEVIN_PRO",
+        "planName": "Pro",
+        "monthlyPromptCredits": -1,
+        "hasPaidFeatures": true,
+        "devinInfo": {
+          "canUseCascade": true,
+          "canUseCli": true,
+          "webappHost": "app.devin.ai",
+          "apiUrl": "https://api.devin.ai",
+          "requestUsageAction": {
+            "kind": "KIND_TEXT_ONLY",
+            "label": "Ask your account admin to raise it"
+          }
+        },
+        "isDevin": true,
+        "billingStrategy": "BILLING_STRATEGY_QUOTA"
+      },
+      "planStart": "2026-09-24T05:41:05Z",
+      "planEnd": "2026-10-24T05:41:05Z",
+      "availablePromptCredits": -1,
+      "dailyQuotaRemainingPercent": 82,
+      "weeklyQuotaRemainingPercent": 59,
+      "overageBalanceMicros": "10000000",
+      "dailyQuotaResetAtUnix": "1790236800",
+      "weeklyQuotaResetAtUnix": "1790496000"
+    }
+  }
+}

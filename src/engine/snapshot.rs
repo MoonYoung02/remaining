@@ -4,9 +4,12 @@ use serde::{Deserialize, Serialize};
 pub enum ProviderId {
     Zai,
     Codex,
+    Claude,
     OpenCode,
     Ollama,
     MiniMax,
+    Antigravity,
+    Devin,
 }
 
 impl ProviderId {
@@ -14,9 +17,12 @@ impl ProviderId {
         match self {
             Self::Zai => "zai",
             Self::Codex => "codex",
+            Self::Claude => "claude",
             Self::OpenCode => "opencode-go",
             Self::Ollama => "ollama",
             Self::MiniMax => "minimax",
+            Self::Antigravity => "antigravity",
+            Self::Devin => "devin",
         }
     }
 
@@ -24,9 +30,12 @@ impl ProviderId {
         match self {
             Self::Zai => "Z.ai",
             Self::Codex => "Codex",
-            Self::OpenCode => "OpenCode",
+            Self::Claude => "Claude",
+            Self::OpenCode => "OpenCode Go",
             Self::Ollama => "Ollama",
             Self::MiniMax => "MiniMax",
+            Self::Antigravity => "Antigravity",
+            Self::Devin => "Devin",
         }
     }
 }
@@ -42,6 +51,7 @@ pub enum ProviderStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowType {
     FiveHours,
+    Daily,
     Weekly,
     Monthly,
     Other,
@@ -140,6 +150,8 @@ pub struct QuotaWindow {
 pub struct ProviderResult {
     pub provider: ProviderId,
     pub name: String,
+    /// Configured account label when a provider kind has multiple accounts.
+    pub account: Option<String>,
     pub status: ProviderStatus,
     pub error: Option<String>,
     pub plan: Option<String>,
@@ -157,6 +169,7 @@ impl ProviderResult {
         Self {
             provider: id,
             name: id.display_name().to_string(),
+            account: None,
             status: ProviderStatus::AuthRequired,
             error: Some("No credentials found".into()),
             plan: None,
@@ -173,6 +186,7 @@ impl ProviderResult {
         Self {
             provider: id,
             name: id.display_name().to_string(),
+            account: None,
             status: ProviderStatus::NetworkError,
             error: Some(msg.into()),
             plan: None,
@@ -189,6 +203,7 @@ impl ProviderResult {
         Self {
             provider: id,
             name: id.display_name().to_string(),
+            account: None,
             status: ProviderStatus::Unavailable,
             error: Some(msg.into()),
             plan: None,

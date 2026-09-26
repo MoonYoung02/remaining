@@ -1,4 +1,5 @@
 use crate::engine::FetchOptions;
+use crate::engine::accounts::AccountContext;
 use crate::engine::snapshot::{
     FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaWindow, WindowType,
 };
@@ -21,15 +22,17 @@ const MINIMAX_COOKIE_QUERY: &str = "
     ORDER BY lastAccessed DESC
     LIMIT 1";
 
-pub async fn fetch(options: &FetchOptions) -> ProviderResult {
+pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
     let id = ProviderId::MiniMax;
     let timeout = &options.timeout;
-    let (api_key_from_file, plan_from_file) = read_minimax_file();
+    let (api_key_from_file, file_plan) = read_minimax_file(account);
+    // An explicit account `plan` label wins over the second ~/.api-minimax line.
+    let plan_from_file = account.setting_str(&["plan"]).or(file_plan);
     let client = reqwest::Client::new();
 
     let mut retry = None;
     let mut had_api_key = false;
-    if let Some(api_key) = resolve_api_key(api_key_from_file) {
+    if let Some(api_key) = resolve_api_key(account, api_key_from_file) {
         had_api_key = true;
         match fetch_with_api_key(
             &client,
@@ -49,7 +52,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
         }
     }
 
-    if let Some(cookie) = resolve_cookie_header(options.allow_browser_cookies) {
+    if let Some(cookie) = resolve_cookie_header(account, options.allow_browser_cookies) {
         return fetch_with_cookie(
             &client,
             cookie,
@@ -96,6 +99,7 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
         windows: vec![],
         credits: vec![],
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -378,7 +382,7 @@ fn parse_response(
                     "currentIntervalRemainingPercent",
                 ],
                 total: &["current_interval_total_count", "currentIntervalTotalCount"],
-                remaining_count: &["current_interval_usage_count", "currentIntervalUsageCount"],
+                used_count: &["current_interval_usage_count", "currentIntervalUsageCount"],
                 end_time: &["end_time", "endTime"],
                 remains_time: &["remains_time", "remainsTime"],
             },
@@ -401,7 +405,7 @@ fn parse_response(
                         "currentWeeklyRemainingPercent",
                     ],
                     total: &["current_weekly_total_count", "currentWeeklyTotalCount"],
-                    remaining_count: &["current_weekly_usage_count", "currentWeeklyUsageCount"],
+                    used_count: &["current_weekly_usage_count", "currentWeeklyUsageCount"],
                     end_time: &["weekly_end_time", "weeklyEndTime"],
                     remains_time: &["weekly_remains_time", "weeklyRemainsTime"],
                 },
@@ -426,6 +430,7 @@ fn parse_response(
         windows,
         credits: vec![],
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
     })
 }
@@ -435,17 +440,23 @@ fn is_text_generation_model(model_name: &str) -> bool {
     normalized == "general" || normalized.contains("minimax-m") || normalized.starts_with("m2.")
 }
 
-fn resolve_api_key(api_key_from_file: Option<String>) -> Option<String> {
-    read_env_trim(&[
-        "MINIMAX_CODING_API_KEY",
-        "MINIMAX_CODING_PLAN_API_KEY",
-        "MINIMAX_API_KEY",
-        "MINIMAX_SUBSCRIPTION_KEY",
-        "MINIMAX_TOKEN",
-    ])
-    .or(api_key_from_file)
-    .or_else(read_opencode_minimax_key)
-    .filter(|key| !key.trim().is_empty())
+fn resolve_api_key(account: &AccountContext, api_key_from_file: Option<String>) -> Option<String> {
+    // Configured account settings first so several MiniMax keys can coexist.
+    account
+        .setting_str(&["api_key", "apiKey"])
+        .or_else(|| account.setting_env(&["api_key_env", "apiKeyEnv"]))
+        .or_else(|| {
+            read_env_trim(&[
+                "MINIMAX_CODING_API_KEY",
+                "MINIMAX_CODING_PLAN_API_KEY",
+                "MINIMAX_API_KEY",
+                "MINIMAX_SUBSCRIPTION_KEY",
+                "MINIMAX_TOKEN",
+            ])
+        })
+        .or(api_key_from_file)
+        .or_else(read_opencode_minimax_key)
+        .filter(|key| !key.trim().is_empty())
 }
 
 struct CookieSource {
@@ -453,7 +464,19 @@ struct CookieSource {
     source_label: String,
 }
 
-fn resolve_cookie_header(allow_browser_cookies: bool) -> Option<CookieSource> {
+fn resolve_cookie_header(
+    account: &AccountContext,
+    allow_browser_cookies: bool,
+) -> Option<CookieSource> {
+    if let Some(raw) = account
+        .setting_str(&["cookie_header", "cookieHeader", "cookie"])
+        .or_else(|| account.setting_env(&["cookie_env", "cookieEnv"]))
+    {
+        return Some(CookieSource {
+            header: normalize_cookie_header(&raw),
+            source_label: "configured cookie_header".to_string(),
+        });
+    }
     if let Some(raw) = read_env_trim(&["MINIMAX_COOKIE_HEADER", "MINIMAX_COOKIE"]) {
         return Some(CookieSource {
             header: normalize_cookie_header(&raw),
@@ -625,8 +648,13 @@ fn resolve_plan_label(file_plan: Option<&str>) -> String {
     }
 }
 
-fn read_minimax_file() -> (Option<String>, Option<String>) {
-    let Some(content) = read_home_file(".api-minimax") else {
+fn read_minimax_file(account: &AccountContext) -> (Option<String>, Option<String>) {
+    // `api_key_file` keeps the ~/.api-minimax two-line format (key, then plan).
+    let content = match account.setting_path(&["api_key_file", "apiKeyFile"]) {
+        Some(path) => std::fs::read_to_string(path).ok(),
+        None => read_home_file(".api-minimax"),
+    };
+    let Some(content) = content else {
         return (None, None);
     };
     let mut lines = content.lines();
@@ -678,7 +706,7 @@ fn response_plan_label(payload: &serde_json::Value, file_plan: Option<&str>) -> 
 struct WindowFieldKeys<'a> {
     remaining_percent: &'a [&'a str],
     total: &'a [&'a str],
-    remaining_count: &'a [&'a str],
+    used_count: &'a [&'a str],
     end_time: &'a [&'a str],
     remains_time: &'a [&'a str],
 }
@@ -721,11 +749,11 @@ fn push_window(
     let Some(total) = first_i64(entry, keys.total).filter(|total| *total > 0) else {
         return;
     };
-    let Some(remaining) = first_i64(entry, keys.remaining_count) else {
+    let Some(used) = first_i64(entry, keys.used_count) else {
         return;
     };
-    let remaining = remaining.clamp(0, total);
-    let used = total - remaining;
+    let used = used.clamp(0, total);
+    let remaining = total - used;
     let used_pct = (used as f64 * 100.0 / total as f64).clamp(0.0, 100.0);
 
     windows.push(QuotaWindow {
@@ -792,6 +820,7 @@ fn auth_result(
         windows: vec![],
         credits: vec![],
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -814,6 +843,7 @@ fn network_result(
         windows: vec![],
         credits: vec![],
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -836,6 +866,7 @@ fn error_result(
         windows: vec![],
         credits: vec![],
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -866,8 +897,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.windows.len(), 2);
-        assert_eq!(result.windows[0].used_percent, Some(75.0));
-        assert!((result.windows[1].used_percent.unwrap() - 16.666_666).abs() < 0.001);
+        assert_eq!(result.windows[0].used_percent, Some(25.0));
+        assert!((result.windows[1].used_percent.unwrap() - 83.333_333).abs() < 0.001);
     }
 
     #[test]

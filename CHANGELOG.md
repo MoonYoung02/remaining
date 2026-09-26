@@ -2,8 +2,11 @@
 
 ## Unreleased
 
+- Added the Devin provider: Devin CLI session credentials (`~/.local/share/devin/credentials.toml`, `DEVIN_API_TOKEN`) query the account service for daily and weekly quota percentages, credit balances, and the on-demand balance.
+- Added named multi-account support per provider kind via `~/.config/remaining/config.json` (`providers.<kind>.accounts` or a bare list), with per-account credential overrides and an `account` label in JSON output.
 - Added JSON snapshot schema v2 with explicit unknown-usage semantics.
-- Added provider parsers and regression fixtures for five providers.
+- Added provider parsers and regression fixtures for six providers.
+- Added Claude Code OAuth subscription, 5-hour, weekly, scoped-model, and extra-usage parsing.
 - Added Codex OAuth refresh, named-limit deduplication, and reset-credit inventory.
 - Improved Z.ai unit-derived percentages and tool metrics.
 - Distinguished Ollama hourly usage from 5-hour sessions.
@@ -15,5 +18,6 @@
 - Removed absolute local paths and endpoint queries from source labels.
 - Added GNOME provider/privacy settings and migrated to `remaining@jsut21.github.io`.
 - Deferred closed-menu rendering, added a subprocess watchdog, fixed enabled/disabled extension-state cleanup, and stopped live-reloading extension code during installation.
+- Hardened GNOME lock/unlock lifecycle handling with delayed refreshes, idempotent teardown, and complete source and subprocess cleanup.
 - Added GNOME install, migration, and uninstall scripts.
 - Added CI, dependency updates, RustSec auditing, package metadata, and public documentation.

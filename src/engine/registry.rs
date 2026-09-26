@@ -1,4 +1,5 @@
 use super::FetchOptions;
+use super::accounts::{self, AccountContext};
 use super::snapshot::{ProviderId, ProviderResult, WindowType};
 use crate::providers;
 
@@ -19,6 +20,14 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         aliases: &["codex", "chatgpt"],
         default_enabled: true,
         auth_methods: &["~/.codex/auth.json"],
+        windows: &[WindowType::FiveHours, WindowType::Weekly],
+    },
+    ProviderDescriptor {
+        id: ProviderId::Claude,
+        display_name: "Claude",
+        aliases: &["claude", "anthropic"],
+        default_enabled: false,
+        auth_methods: &["~/.claude/.credentials.json"],
         windows: &[WindowType::FiveHours, WindowType::Weekly],
     },
     ProviderDescriptor {
@@ -46,7 +55,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         auth_methods: &[
             "OLLAMA_SESSION_COOKIE",
             "~/.config/ollama-usage/session",
-            "Firefox cookies (default)",
+            "Firefox cookies (with --browser-cookies)",
         ],
         windows: &[WindowType::FiveHours, WindowType::Weekly],
     },
@@ -54,12 +63,15 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         id: ProviderId::OpenCode,
         display_name: "OpenCode Go",
         aliases: &["opencode-go", "opencode", "go"],
-        default_enabled: false,
+        default_enabled: true,
         auth_methods: &[
+            "OpenCode Go Usage API",
+            "OPENCODE_GO_API_KEY",
+            "~/.local/share/opencode/auth.json (opencode-go)",
             "OPENCODE_GO_WORKSPACE_ID",
             "OPENCODE_GO_AUTH_COOKIE",
             "~/.config/opencode-quota/opencode-go.json",
-            "Chrome cookies (default)",
+            "Firefox/Chrome cookies (with --browser-cookies)",
         ],
         windows: &[
             WindowType::FiveHours,
@@ -76,9 +88,33 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
             "MINIMAX_API_KEY",
             "MINIMAX_SUBSCRIPTION_KEY",
             "~/.api-minimax",
-            "Firefox cookies (default)",
+            "Firefox cookies (with --browser-cookies)",
         ],
         windows: &[WindowType::FiveHours, WindowType::Weekly],
+    },
+    ProviderDescriptor {
+        id: ProviderId::Antigravity,
+        display_name: "Antigravity",
+        aliases: &["antigravity", "agy", "gemini"],
+        default_enabled: true,
+        auth_methods: &[
+            "Antigravity Language Server",
+            "~/.gemini/antigravity-cli",
+            "~/.gemini/oauth_creds.json",
+        ],
+        windows: &[WindowType::FiveHours, WindowType::Weekly],
+    },
+    ProviderDescriptor {
+        id: ProviderId::Devin,
+        display_name: "Devin",
+        aliases: &["devin", "devin-cli", "cognition"],
+        default_enabled: true,
+        auth_methods: &[
+            "~/.local/share/devin/credentials.toml",
+            "~/.config/devin/config.json",
+            "DEVIN_API_TOKEN",
+        ],
+        windows: &[WindowType::Daily, WindowType::Weekly],
     },
 ];
 
@@ -125,13 +161,34 @@ pub fn find_by_alias(alias: &str) -> Option<&'static ProviderDescriptor> {
     })
 }
 
-pub async fn fetch_provider(id: ProviderId, options: &FetchOptions) -> ProviderResult {
+/// Fetches every configured account of one provider kind. Without a config
+/// file this is exactly one implicit account, matching the original behavior.
+pub async fn fetch_provider(id: ProviderId, options: &FetchOptions) -> Vec<ProviderResult> {
+    let accounts = accounts::for_provider(id);
+    let mut results = Vec::with_capacity(accounts.len());
+    for account in &accounts {
+        let mut result = dispatch_provider(id, options, account).await;
+        result.account = account.name.clone();
+        result.name = account.display_name(id.display_name());
+        results.push(result);
+    }
+    results
+}
+
+async fn dispatch_provider(
+    id: ProviderId,
+    options: &FetchOptions,
+    account: &AccountContext,
+) -> ProviderResult {
     match id {
-        ProviderId::Zai => providers::zai::fetch(options).await,
-        ProviderId::Codex => providers::codex::fetch(options).await,
-        ProviderId::OpenCode => providers::opencode::fetch(options).await,
-        ProviderId::Ollama => providers::ollama::fetch(options).await,
-        ProviderId::MiniMax => providers::minimax::fetch(options).await,
+        ProviderId::Zai => providers::zai::fetch(options, account).await,
+        ProviderId::Codex => providers::codex::fetch(options, account).await,
+        ProviderId::Claude => providers::claude::fetch(options, account).await,
+        ProviderId::OpenCode => providers::opencode::fetch(options, account).await,
+        ProviderId::Ollama => providers::ollama::fetch(options, account).await,
+        ProviderId::MiniMax => providers::minimax::fetch(options, account).await,
+        ProviderId::Antigravity => providers::antigravity::fetch(options, account).await,
+        ProviderId::Devin => providers::devin::fetch(options, account).await,
     }
 }
 
@@ -142,6 +199,10 @@ mod tests {
     #[test]
     fn unknown_provider_specs_are_detectable() {
         assert!(find_by_alias("codex").is_some());
+        assert_eq!(
+            find_by_alias("anthropic").map(|provider| provider.id),
+            Some(ProviderId::Claude)
+        );
         assert!(find_by_alias("definitely-not-a-provider").is_none());
     }
 
@@ -149,5 +210,10 @@ mod tests {
     fn aliases_do_not_duplicate_provider_fetches() {
         let specs = vec!["codex".to_string(), "chatgpt".to_string()];
         assert_eq!(provider_ids_from_specs(&specs), vec![ProviderId::Codex]);
+    }
+
+    #[test]
+    fn opencode_go_is_included_in_the_default_provider_set() {
+        assert!(default_provider_ids().contains(&ProviderId::OpenCode));
     }
 }

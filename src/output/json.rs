@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 fn window_type_str(w: &WindowType) -> &'static str {
     match w {
         WindowType::FiveHours => "5h",
+        WindowType::Daily => "daily",
         WindowType::Weekly => "weekly",
         WindowType::Monthly => "monthly",
         WindowType::Other => "other",
@@ -51,7 +52,10 @@ fn window_json(provider: ProviderId, window: &QuotaWindow) -> Value {
             .used_percent
             .map(|used| (100.0 - used).clamp(0.0, 100.0))
     };
-    let used_percent = window.used_percent.map(|used| used.clamp(0.0, 100.0));
+    let used_percent = window
+        .used_percent
+        .filter(|p| p.is_finite())
+        .map(|used| used.clamp(0.0, 100.0));
 
     let mut obj = json!({
         "type": window_type_str(&window.wtype),
@@ -117,6 +121,7 @@ fn results_json(results: &[ProviderResult]) -> Value {
                 "schema_version": 2,
                 "provider": r.provider.as_str(),
                 "name": r.name,
+                "account": r.account,
                 "status": status_str(&r.status),
                 "plan": r.plan,
                 "source": source.as_str(),
@@ -168,6 +173,7 @@ mod tests {
             }],
             credits: vec![],
             metrics: vec![],
+            account: None,
             fetched_at: chrono::Local::now(),
         };
 
@@ -176,5 +182,78 @@ mod tests {
         assert_eq!(output[0]["windows"][0]["used_percent"], Value::Null);
         assert_eq!(output[0]["windows"][0]["remaining_percent"], Value::Null);
         assert_eq!(output[0]["windows"][0]["usage_known"], false);
+    }
+
+    #[test]
+    fn json_output_matches_published_schema() {
+        let available = ProviderResult {
+            provider: ProviderId::MiniMax,
+            name: "MiniMax".to_string(),
+            status: ProviderStatus::Available,
+            error: None,
+            plan: Some("Pro".to_string()),
+            source: Some(FetchSource::ApiKey),
+            source_label: Some("fixture".to_string()),
+            windows: vec![
+                QuotaWindow {
+                    wtype: WindowType::FiveHours,
+                    label: "5h".to_string(),
+                    used_percent: Some(25.0),
+                    limit: 1000,
+                    remaining: 750,
+                    resets_at_epoch: Some(1_800_000_000),
+                    resets_at_str: Some("in 2h".to_string()),
+                    has_real_remaining: true,
+                    is_synthetic: false,
+                },
+                QuotaWindow {
+                    wtype: WindowType::Weekly,
+                    label: "Weekly".to_string(),
+                    used_percent: None,
+                    limit: 0,
+                    remaining: 0,
+                    resets_at_epoch: None,
+                    resets_at_str: None,
+                    has_real_remaining: false,
+                    is_synthetic: true,
+                },
+            ],
+            credits: vec![CreditBalance {
+                label: "Credits".to_string(),
+                remaining: Some(42),
+                total: Some(100),
+                unit: QuotaUnit::Credits,
+                expires_at_epoch: Some(1_900_000_000),
+                source_label: Some("fixture".to_string()),
+            }],
+            metrics: vec![UsageMetric {
+                label: "Spend".to_string(),
+                value: 1.25,
+                unit: QuotaUnit::Usd,
+                period: Some("30d".to_string()),
+                source_label: None,
+            }],
+            account: None,
+            fetched_at: chrono::Local::now(),
+        };
+        let mut results = vec![
+            available,
+            ProviderResult::auth_required(ProviderId::Claude),
+            ProviderResult::network_error(ProviderId::Codex, "connection refused"),
+            ProviderResult::unavailable(ProviderId::Ollama, "internal error (task failed)"),
+        ];
+        // A result missing its fetch source must serialize to a valid "unknown".
+        results[1].source = None;
+
+        let schema: Value =
+            serde_json::from_str(include_str!("../../schemas/remaining.schema.json")).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+
+        let output = results_json(&results);
+        let errors: Vec<String> = validator
+            .iter_errors(&output)
+            .map(|error| format!("{} at {}", error, error.instance_path()))
+            .collect();
+        assert!(errors.is_empty(), "schema violations: {errors:?}");
     }
 }

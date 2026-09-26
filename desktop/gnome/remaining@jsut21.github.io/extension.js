@@ -11,16 +11,23 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 const REFRESH_SECONDS = 300;
+const INITIAL_REFRESH_DELAY_SECONDS = 5;
 const PROVIDERS_PER_ROW = 3;
+const MAX_PANEL_ITEMS = 6;
+const CRITICAL_PERCENT = 15;
+const RESET_JUMP_PERCENT = 30;
 const PROVIDER_OPTIONS = [
     {id: 'codex', name: 'Codex', detail: 'ChatGPT OAuth'},
+    {id: 'claude', name: 'Claude', detail: 'Claude Code OAuth'},
     {id: 'zai', name: 'Z.ai', detail: 'API key'},
     {id: 'ollama', name: 'Ollama Cloud', detail: 'Session cookie'},
     {id: 'opencode-go', name: 'OpenCode Go', detail: 'Workspace or local database'},
     {id: 'minimax', name: 'MiniMax', detail: 'API key or session cookie'},
+    {id: 'antigravity', name: 'Antigravity', detail: 'Language Server or OAuth'},
+    {id: 'devin', name: 'Devin', detail: 'Devin CLI session token'},
 ];
 const PROVIDER_ORDER = PROVIDER_OPTIONS.map(provider => provider.id);
-const DEFAULT_PROVIDER_IDS = ['codex', 'zai', 'ollama'];
+const DEFAULT_PROVIDER_IDS = ['codex', 'zai', 'ollama', 'opencode-go', 'antigravity'];
 
 function findRemainingBinary() {
     const fromPath = GLib.find_program_in_path('remaining');
@@ -293,14 +300,94 @@ function providerDisplayName(provider) {
     return provider.name ?? provider.provider ?? 'Usage';
 }
 
+function providerBaseName(provider) {
+    const name = providerDisplayName(provider);
+    const account = provider?.account;
+    if (account) {
+        const suffix = ` (${account})`;
+        if (name.endsWith(suffix))
+            return name.slice(0, -suffix.length);
+    }
+    return name;
+}
+
+function needsAttention(provider) {
+    return Boolean(provider?.status) && provider.status !== 'available';
+}
+
+function worstProvider(data) {
+    let worst = null;
+    let worstPercent = Infinity;
+    for (const provider of data) {
+        const percent = remainingPercent(providerHealthWindow(provider));
+        if (percent === null || percent === undefined)
+            continue;
+        if (percent < worstPercent) {
+            worstPercent = percent;
+            worst = provider;
+        }
+    }
+    return worst;
+}
+
+function shortResetText(window) {
+    if (!window || !window.resets_at_epoch)
+        return null;
+    const now = Math.floor(Date.now() / 1000);
+    const seconds = Math.max(0, Math.floor(window.resets_at_epoch - now));
+    if (seconds <= 0)
+        return 'now';
+    const minutes = Math.max(1, Math.floor(seconds / 60));
+    const days = Math.floor(minutes / 1440);
+    const hours = Math.floor((minutes % 1440) / 60);
+    const mins = minutes % 60;
+    if (days > 0)
+        return `${days}d`;
+    if (hours > 0)
+        return `${hours}h`;
+    return `${mins}m`;
+}
+
+function nextResetShort(provider) {
+    const now = Math.floor(Date.now() / 1000);
+    const upcoming = (provider?.windows ?? [])
+        .filter(window =>
+            typeof window.resets_at_epoch === 'number' &&
+            window.resets_at_epoch > now)
+        .sort((left, right) => left.resets_at_epoch - right.resets_at_epoch);
+    const text = shortResetText(upcoming[0]);
+    return text ? `↻ ${text}` : null;
+}
+
+function staleText(fetchedAt) {
+    if (!fetchedAt)
+        return null;
+    const epoch = Date.parse(String(fetchedAt));
+    if (!Number.isFinite(epoch))
+        return null;
+    const seconds = Math.max(0, Math.floor((Date.now() - epoch) / 1000));
+    if (seconds < 60)
+        return 'updated just now';
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60)
+        return `updated ${minutes}m ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24)
+        return `updated ${hours}h ago`;
+    return `updated ${Math.floor(hours / 24)}d ago`;
+}
+
 function summaryText(provider) {
     if (!provider || provider.error)
         return `${providerDisplayName(provider)} ?`;
     const five = windowByType(provider, '5h');
+    const daily = windowByType(provider, 'daily');
     const weekly = windowByType(provider, 'weekly');
     const parts = [];
     if (five)
         parts.push(`5h ${percentText(remainingPercent(five))}`);
+    if (daily)
+        parts.push(`D ${percentText(remainingPercent(daily))}`);
     if (weekly)
         parts.push(`W ${percentText(remainingPercent(weekly))}`);
     if (parts.length > 0)
@@ -366,17 +453,20 @@ class Meter extends St.DrawingArea {
 
     _draw(area) {
         const cr = area.get_context();
-        const [width, height] = area.get_surface_size();
-        const cx = width / 2;
-        const cy = height / 2;
-        this._arc(cr, cx, cy, 7.1, this._primary, 2.4);
-        if (this._secondary !== null && this._secondary !== undefined)
-            this._arc(cr, cx, cy, 4.1, this._secondary, 2.0);
-        const [r, g, b] = colorForRemaining(this._secondary ?? this._primary);
-        cr.setSourceRGBA(r, g, b, 1);
-        cr.arc(cx, cy, 1.7, 0, Math.PI * 2);
-        cr.fill();
-        cr.$dispose();
+        try {
+            const [width, height] = area.get_surface_size();
+            const cx = width / 2;
+            const cy = height / 2;
+            this._arc(cr, cx, cy, 7.1, this._primary, 2.4);
+            if (this._secondary !== null && this._secondary !== undefined)
+                this._arc(cr, cx, cy, 4.1, this._secondary, 2.0);
+            const [r, g, b] = colorForRemaining(this._secondary ?? this._primary);
+            cr.setSourceRGBA(r, g, b, 1);
+            cr.arc(cx, cy, 1.7, 0, Math.PI * 2);
+            cr.fill();
+        } finally {
+            cr.$dispose();
+        }
     }
 });
 
@@ -430,6 +520,7 @@ class RemainingIndicator extends PanelMenu.Button {
         this._initialRefreshId = 0;
         this._timeoutId = 0;
         this._watchdogId = 0;
+        this._renderIdleId = 0;
         this._menuSignalId = 0;
         this._menuDirty = false;
         this._refreshing = false;
@@ -442,10 +533,17 @@ class RemainingIndicator extends PanelMenu.Button {
         this._enabledProviderIds = this._readEnabledProviders();
         this._allowBrowserCookies = this._getBooleanSetting('allow-browser-cookies');
         this._allowCustomEndpoints = this._getBooleanSetting('allow-custom-endpoints');
+        this._panelMode = this._getStringSetting('panel-mode', 'pinned');
+        this._panelLabelFormat = this._getStringSetting('panel-label-format', 'detailed');
+        this._panelStatusBadge = this._getBooleanSetting('panel-status-badge');
+        this._sortWorstFirst = this._getBooleanSetting('sort-worst-first');
+        this._notifyQuota = this._getBooleanSetting('notify-quota');
+        this._healthHistory = new Map();
         this._panelProviderId = this._settings?.get_string('panel-provider') || 'codex';
         this._selectedProviderId = this._panelProviderId;
+        this._ensureProviderSelection();
 
-        const panelBox = new St.BoxLayout({
+        this._panelBox = new St.BoxLayout({
             style_class: 'remaining-panel-button',
             y_align: Clutter.ActorAlign.CENTER,
         });
@@ -455,9 +553,9 @@ class RemainingIndicator extends PanelMenu.Button {
             style_class: 'remaining-panel-label',
             y_align: Clutter.ActorAlign.CENTER,
         });
-        panelBox.add_child(this._meter);
-        panelBox.add_child(this._label);
-        this.add_child(panelBox);
+        this._panelBox.add_child(this._meter);
+        this._panelBox.add_child(this._label);
+        this.add_child(this._panelBox);
 
         this._rootItem = new PopupMenu.PopupBaseMenuItem({
             reactive: false,
@@ -478,8 +576,9 @@ class RemainingIndicator extends PanelMenu.Button {
         );
 
         this._renderMenu();
-        this._initialRefreshId = GLib.idle_add(
+        this._initialRefreshId = GLib.timeout_add_seconds(
             GLib.PRIORITY_DEFAULT_IDLE,
+            INITIAL_REFRESH_DELAY_SECONDS,
             () => {
                 this._initialRefreshId = 0;
                 this.refresh();
@@ -497,6 +596,9 @@ class RemainingIndicator extends PanelMenu.Button {
     }
 
     destroy() {
+        if (this._disposed)
+            return;
+
         this._disposed = true;
         if (this._initialRefreshId) {
             GLib.Source.remove(this._initialRefreshId);
@@ -506,20 +608,22 @@ class RemainingIndicator extends PanelMenu.Button {
             GLib.Source.remove(this._timeoutId);
             this._timeoutId = 0;
         }
+        if (this._renderIdleId) {
+            GLib.Source.remove(this._renderIdleId);
+            this._renderIdleId = 0;
+        }
         this._clearRefreshWatchdog();
         if (this._menuSignalId) {
             this.menu.disconnect(this._menuSignalId);
             this._menuSignalId = 0;
         }
-        this._cancellable?.cancel();
-        this._cancellable = null;
-        try {
-            this._proc?.force_exit();
-        } catch {
-            // The process may already have exited.
-        }
-        this._proc = null;
+        this._cancelRefresh();
         super.destroy();
+        this._root = null;
+        this._rootItem = null;
+        this._meter = null;
+        this._label = null;
+        this._settings = null;
     }
 
     _clearRefreshWatchdog() {
@@ -573,6 +677,15 @@ class RemainingIndicator extends PanelMenu.Button {
         }
     }
 
+    _getStringSetting(key, fallback) {
+        try {
+            return this._settings?.get_string(key) || fallback;
+        } catch (error) {
+            console.warn('Remaining could not read ' + key + ': ' + error.message);
+            return fallback;
+        }
+    }
+
     _commandArgs() {
         const args = [
             this._remaining,
@@ -593,6 +706,11 @@ class RemainingIndicator extends PanelMenu.Button {
     refresh() {
         if (this._disposed || this._refreshing)
             return;
+
+        if (this._initialRefreshId) {
+            GLib.Source.remove(this._initialRefreshId);
+            this._initialRefreshId = 0;
+        }
 
         if (!this._remaining) {
             this._lastError = 'remaining executable not found';
@@ -635,7 +753,11 @@ class RemainingIndicator extends PanelMenu.Button {
                 if (!Array.isArray(parsed))
                     throw new Error('remaining returned invalid JSON');
 
-                this._data = orderedProviders(parsed);
+                const providers = parsed.filter(entry =>
+                    entry && typeof entry === 'object' &&
+                    typeof entry.provider === 'string');
+                this._data = orderedProviders(providers);
+                this._maybeNotify();
                 this._ensureProviderSelection();
                 this._refreshing = false;
                 this._lastError = null;
@@ -667,6 +789,22 @@ class RemainingIndicator extends PanelMenu.Button {
         this._requestMenuRender();
     }
 
+    _cancelRefresh() {
+        this._clearRefreshWatchdog();
+        const cancellable = this._cancellable;
+        const proc = this._proc;
+        this._cancellable = null;
+        this._proc = null;
+
+        this._refreshing = false;
+        cancellable?.cancel();
+        try {
+            proc?.force_exit();
+        } catch {
+            // The process may already have exited.
+        }
+    }
+
     _ensureProviderSelection() {
         if (this._data.length === 0)
             return;
@@ -692,16 +830,7 @@ class RemainingIndicator extends PanelMenu.Button {
     }
 
     _restartRefresh() {
-        this._clearRefreshWatchdog();
-        this._cancellable?.cancel();
-        this._cancellable = null;
-        try {
-            this._proc?.force_exit();
-        } catch {
-            // The process may already have exited.
-        }
-        this._proc = null;
-        this._refreshing = false;
+        this._cancelRefresh();
         this._lastError = null;
         this.refresh();
     }
@@ -757,14 +886,14 @@ class RemainingIndicator extends PanelMenu.Button {
 
     _toggleSettings() {
         this._showSettings = !this._showSettings;
-        this._renderMenu();
+        this._requestMenuRender();
     }
 
     _selectProvider(providerId) {
         if (providerId === this._selectedProviderId)
             return;
         this._selectedProviderId = providerId;
-        this._renderMenu();
+        this._requestMenuRender();
     }
 
     _pinProvider(providerId) {
@@ -773,7 +902,7 @@ class RemainingIndicator extends PanelMenu.Button {
         this._panelProviderId = providerId;
         this._storePanelProvider();
         this._renderPanel();
-        this._renderMenu();
+        this._requestMenuRender();
     }
 
     _toggleSection(key) {
@@ -787,7 +916,7 @@ class RemainingIndicator extends PanelMenu.Button {
             }
             this._expandedSections.add(key);
         }
-        this._renderMenu();
+        this._requestMenuRender();
     }
 
     _clearRoot() {
@@ -795,20 +924,136 @@ class RemainingIndicator extends PanelMenu.Button {
             child.destroy();
     }
 
+    _displayProviders() {
+        if (!this._sortWorstFirst)
+            return this._data;
+        const score = provider => {
+            const percent = remainingPercent(providerHealthWindow(provider));
+            return percent === null || percent === undefined ? Infinity : percent;
+        };
+        return [...this._data].sort((left, right) => score(left) - score(right));
+    }
+
+    _maybeNotify() {
+        const next = new Map();
+        const alerts = [];
+        for (const provider of this._data) {
+            const name = providerDisplayName(provider);
+            for (const window of provider.windows ?? []) {
+                const percent = remainingPercent(window);
+                if (percent === null || percent === undefined)
+                    continue;
+                const key = [
+                    provider.provider,
+                    provider.account ?? '',
+                    window.label ?? window.type,
+                ].join(':');
+                const previous = this._healthHistory.get(key);
+                next.set(key, percent);
+                if (previous === undefined || !this._notifyQuota)
+                    continue;
+                const label = windowLabelParts(window).label;
+                if (previous > CRITICAL_PERCENT && percent <= CRITICAL_PERCENT)
+                    alerts.push(`${name} ${label} down to ${percentText(percent)}`);
+                else if (percent - previous >= RESET_JUMP_PERCENT)
+                    alerts.push(`${name} ${label} reset to ${percentText(percent)}`);
+            }
+        }
+        this._healthHistory = next;
+        for (const alert of alerts.slice(0, 3))
+            Main.notify('Remaining', alert);
+    }
+
+    _panelLabel(provider) {
+        switch (this._panelLabelFormat) {
+        case 'compact':
+            return `${providerBaseName(provider)} ${percentText(remainingPercent(providerHealthWindow(provider)))}`;
+        case 'reset': {
+            const reset = nextResetShort(provider);
+            const summary = summaryText(provider);
+            return reset ? `${summary} · ${reset}` : summary;
+        }
+        default:
+            return summaryText(provider);
+        }
+    }
+
+    _panelItem(provider) {
+        const percent = remainingPercent(providerHealthWindow(provider));
+        const item = new St.BoxLayout({
+            style_class: 'remaining-panel-item',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        item.add_child(new St.Widget({
+            style_class: 'remaining-panel-item-dot remaining-fill-' +
+                toneForRemaining(percent),
+        }));
+        item.add_child(new St.Label({
+            text: `${providerBaseName(provider)} ${percentText(percent)}`,
+            style_class: 'remaining-panel-item-label',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        return item;
+    }
+
     _renderPanel() {
-        const active = activeProvider(this._data, this._panelProviderId);
+        for (const child of [...this._panelBox.get_children()]) {
+            this._panelBox.remove_child(child);
+            if (child !== this._meter && child !== this._label)
+                child.destroy();
+        }
+
+        if (this._panelStatusBadge && this._data.some(needsAttention)) {
+            this._panelBox.add_child(new St.Label({
+                text: '!',
+                style_class: 'remaining-panel-badge',
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+        }
+
+        if (this._data.length === 0) {
+            this._panelBox.add_child(this._meter);
+            this._panelBox.add_child(this._label);
+            this._label.set_text(this._refreshing ? 'Usage ...' : 'Usage unavailable');
+            this._meter.setPercents(null, null);
+            return;
+        }
+
+        if (this._panelMode === 'all') {
+            const providers = this._displayProviders();
+            const shown = providers.slice(0, MAX_PANEL_ITEMS);
+            for (const provider of shown)
+                this._panelBox.add_child(this._panelItem(provider));
+            if (providers.length > shown.length) {
+                this._panelBox.add_child(new St.Label({
+                    text: `+${providers.length - shown.length}`,
+                    style_class: 'remaining-panel-item-label',
+                    y_align: Clutter.ActorAlign.CENTER,
+                }));
+            }
+            return;
+        }
+
+        const active = this._panelMode === 'worst'
+            ? worstProvider(this._data) ?? activeProvider(this._data, this._panelProviderId)
+            : activeProvider(this._data, this._panelProviderId);
         if (!active) {
+            this._panelBox.add_child(this._meter);
+            this._panelBox.add_child(this._label);
             this._label.set_text('Usage unavailable');
             this._meter.setPercents(null, null);
             return;
         }
 
-        this._label.set_text(summaryText(active));
+        this._panelBox.add_child(this._meter);
+        this._panelBox.add_child(this._label);
+        this._label.set_text(this._panelLabel(active));
         const five = windowByType(active, '5h');
         const weekly = windowByType(active, 'weekly');
+        const primary = five ?? providerHealthWindow(active);
         this._meter.setPercents(
-            remainingPercent(five ?? active.windows?.[0]),
-            remainingPercent(weekly)
+            remainingPercent(primary),
+            primary === weekly ? null : remainingPercent(weekly)
         );
     }
 
@@ -825,14 +1070,28 @@ class RemainingIndicator extends PanelMenu.Button {
         const fetchedAt = this._data[0]?.fetched_at;
         if (!fetchedAt)
             return 'Waiting for usage data';
-        const time = fetchedAt.split('T')[1]?.slice(0, 8) ?? '';
+        const time = String(fetchedAt).split('T')[1]?.slice(0, 8) ?? '';
         return 'Updated ' + time + ' · ' + this._data.length + ' providers';
     }
 
     _requestMenuRender() {
         this._menuDirty = true;
         if (!this._disposed && this.menu.isOpen)
+            this._scheduleMenuRender();
+    }
+
+    // Rebuilding the menu destroys every child of this._root. Interaction
+    // handlers (St.Button clicked, PopupMenu.Switch toggled) reach here while
+    // the emitting widget is still on the signal stack, so the rebuild must be
+    // deferred to an idle callback instead of destroying the emitter in place.
+    _scheduleMenuRender() {
+        if (this._disposed || this._renderIdleId)
+            return;
+        this._renderIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._renderIdleId = 0;
             this._renderMenu();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _renderMenu() {
@@ -840,6 +1099,21 @@ class RemainingIndicator extends PanelMenu.Button {
             return;
         this._menuDirty = false;
         this._clearRoot();
+        try {
+            this._buildMenu();
+        } catch (error) {
+            console.warn(`Remaining Bar failed to render menu: ${error.message}`);
+            this._clearRoot();
+            this._root.add_child(textLabel(
+                'Remaining Bar hit an internal error while rendering. ' +
+                    'It will retry on the next update.',
+                'remaining-error',
+                {wrap: true, x_expand: true, y_align: Clutter.ActorAlign.START}
+            ));
+        }
+    }
+
+    _buildMenu() {
         this._root.add_child(this._header(
             this._showSettings ? 'Settings' : 'Remaining',
             this._showSettings
@@ -993,6 +1267,58 @@ class RemainingIndicator extends PanelMenu.Button {
             style_class: 'remaining-divider remaining-settings-divider',
             x_expand: true,
         }));
+        content.add_child(textLabel('Panel', 'remaining-settings-section-title'));
+
+        const panel = new St.BoxLayout({
+            vertical: true,
+            style_class: 'remaining-settings-list',
+            x_expand: true,
+        });
+        panel.add_child(this._settingsOptionRow({
+            title: 'Display mode',
+            subtitle: 'What the top bar shows',
+            options: [
+                {id: 'pinned', label: 'Pinned'},
+                {id: 'all', label: 'All'},
+                {id: 'worst', label: 'Most critical'},
+            ],
+            current: this._panelMode,
+            onSelect: value => this._setPanelOption('panel-mode', value),
+        }));
+        panel.add_child(this._settingsOptionRow({
+            title: 'Label format',
+            subtitle: 'Text shown next to the panel meter',
+            options: [
+                {id: 'detailed', label: 'Detailed'},
+                {id: 'compact', label: 'Compact'},
+                {id: 'reset', label: 'Reset time'},
+            ],
+            current: this._panelLabelFormat,
+            onSelect: value => this._setPanelOption('panel-label-format', value),
+        }));
+        panel.add_child(this._settingsToggleRow({
+            title: 'Attention badge',
+            subtitle: 'Mark the panel when a provider needs attention',
+            active: this._panelStatusBadge,
+            onToggle: value => this._setPanelOption('panel-status-badge', value),
+        }));
+        panel.add_child(this._settingsToggleRow({
+            title: 'Sort by lowest quota',
+            subtitle: 'Show providers with the least remaining first',
+            active: this._sortWorstFirst,
+            onToggle: value => this._setPanelOption('sort-worst-first', value),
+        }));
+        panel.add_child(this._settingsToggleRow({
+            title: 'Quota alerts',
+            subtitle: 'Notify on critical quota and window resets',
+            active: this._notifyQuota,
+            onToggle: value => this._setPanelOption('notify-quota', value),
+        }));
+        content.add_child(panel);
+        content.add_child(new St.Widget({
+            style_class: 'remaining-divider remaining-settings-divider',
+            x_expand: true,
+        }));
         content.add_child(textLabel('Data access', 'remaining-settings-section-title'));
 
         const access = new St.BoxLayout({
@@ -1016,6 +1342,77 @@ class RemainingIndicator extends PanelMenu.Button {
 
         scroll.set_child(content);
         return scroll;
+    }
+
+    _setPanelOption(key, value) {
+        try {
+            const applied = typeof value === 'boolean'
+                ? this._settings?.set_boolean(key, value)
+                : this._settings?.set_string(key, value);
+            if (applied === false)
+                return false;
+        } catch (error) {
+            console.warn('Remaining could not save ' + key + ': ' + error.message);
+            return false;
+        }
+        switch (key) {
+        case 'panel-mode':
+            this._panelMode = value;
+            break;
+        case 'panel-label-format':
+            this._panelLabelFormat = value;
+            break;
+        case 'panel-status-badge':
+            this._panelStatusBadge = value;
+            break;
+        case 'sort-worst-first':
+            this._sortWorstFirst = value;
+            break;
+        case 'notify-quota':
+            this._notifyQuota = value;
+            break;
+        }
+        this._renderPanel();
+        this._requestMenuRender();
+        return true;
+    }
+
+    _settingsOptionRow({title, subtitle, options, current, onSelect}) {
+        const row = new St.BoxLayout({
+            style_class: 'remaining-settings-option-row',
+            x_expand: true,
+        });
+        const copy = new St.BoxLayout({
+            vertical: true,
+            style_class: 'remaining-settings-row-copy',
+            x_expand: true,
+        });
+        copy.add_child(textLabel(title, 'remaining-settings-row-title', {x_expand: true}));
+        copy.add_child(textLabel(subtitle, 'remaining-settings-row-subtitle', {x_expand: true}));
+        row.add_child(copy);
+
+        const segments = new St.BoxLayout({
+            style_class: 'remaining-segments',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        for (const option of options) {
+            const segment = new St.Button({
+                style_class: option.id === current
+                    ? 'remaining-segment remaining-segment-active'
+                    : 'remaining-segment',
+                label: option.label,
+                can_focus: true,
+                track_hover: true,
+                accessible_name: title + ': ' + option.label,
+            });
+            segment.connect('clicked', () => {
+                if (onSelect(option.id) !== false)
+                    this._requestMenuRender();
+            });
+            segments.add_child(segment);
+        }
+        row.add_child(segments);
+        return row;
     }
 
     _settingsToggleRow({title, subtitle, active, onToggle}) {
@@ -1080,7 +1477,7 @@ class RemainingIndicator extends PanelMenu.Button {
         heading.add_child(panelState);
         section.add_child(heading);
 
-        const providers = orderedProviders(this._data);
+        const providers = this._displayProviders();
         const rows = new St.BoxLayout({
             vertical: true,
             style_class: 'remaining-provider-summary-grid',
@@ -1126,10 +1523,16 @@ class RemainingIndicator extends PanelMenu.Button {
             style_class: 'remaining-provider-status-dot remaining-fill-' + tone,
         }));
         identity.add_child(textLabel(
-            providerDisplayName(provider),
+            providerBaseName(provider),
             'remaining-provider-summary-name',
             {x_expand: true}
         ));
+        if (provider.account) {
+            identity.add_child(textLabel(
+                provider.account,
+                'remaining-account-chip'
+            ));
+        }
 
         const selectHeader = new St.Button({
             style_class: 'remaining-provider-select-button',
@@ -1188,8 +1591,9 @@ class RemainingIndicator extends PanelMenu.Button {
 
     _summaryWindows(provider) {
         const five = windowByType(provider, '5h');
+        const daily = windowByType(provider, 'daily');
         const weekly = windowByType(provider, 'weekly');
-        const primary = [five, weekly].filter(Boolean);
+        const primary = [five, daily, weekly].filter(Boolean);
         if (primary.length > 0)
             return primary;
         return (provider.windows ?? []).slice(0, 2);
@@ -1219,6 +1623,14 @@ class RemainingIndicator extends PanelMenu.Button {
         ));
         metric.add_child(top);
         metric.add_child(new ProgressBar(remaining, true));
+        const reset = shortResetText(window);
+        if (reset) {
+            metric.add_child(textLabel(
+                '↻ ' + reset,
+                'remaining-provider-summary-reset',
+                {x_expand: true}
+            ));
+        }
         return metric;
     }
 
@@ -1315,6 +1727,9 @@ class RemainingIndicator extends PanelMenu.Button {
         ));
         if (provider.plan)
             meta.add_child(textLabel(provider.plan, 'remaining-provider-plan'));
+        const stale = staleText(provider.fetched_at);
+        if (stale)
+            meta.add_child(textLabel(stale, 'remaining-detail-stale'));
         row.add_child(meta);
         return row;
     }
@@ -1572,16 +1987,26 @@ class RemainingIndicator extends PanelMenu.Button {
 
 export default class RemainingBarExtension extends Extension {
     enable() {
-        console.log(
-            'Remaining Bar: enabled UI v' + this.metadata.version);
+        if (this._indicator) {
+            this._indicator.destroy();
+            this._indicator = null;
+        }
         this._settings = this.getSettings();
         this._indicator = new RemainingIndicator(this._settings);
-        Main.panel.addToStatusArea(this.uuid, this._indicator, 1, 'right');
+        try {
+            Main.panel.addToStatusArea(this.uuid, this._indicator, 1, 'right');
+        } catch (error) {
+            this._indicator.destroy();
+            this._indicator = null;
+            this._settings = null;
+            throw error;
+        }
     }
 
     disable() {
-        this._indicator?.destroy();
+        const indicator = this._indicator;
         this._indicator = null;
+        indicator?.destroy();
         this._settings = null;
     }
 }

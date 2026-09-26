@@ -1,9 +1,10 @@
 use crate::engine::FetchOptions;
+use crate::engine::accounts::AccountContext;
 use crate::engine::snapshot::{
     FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaUnit, QuotaWindow, UsageMetric,
     WindowType,
 };
-use crate::utils::{home_dir, network_error_message};
+use crate::utils::{home_dir, network_error_message, read_home_file};
 use aes::cipher::{BlockDecryptMut, KeyIvInit};
 use chrono::{Datelike, TimeZone};
 use std::fs::{File, OpenOptions};
@@ -14,20 +15,33 @@ use std::time::Duration;
 
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
-const OPENCODE_NAME: &str = "OpenCode";
+const OPENCODE_NAME: &str = "OpenCode Go";
 const OPENCODE_GO_PLAN: &str = "Go plan";
+const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 const OPENCODE_SERVER_URL: &str = "https://opencode.ai/_server";
 const OPENCODE_WORKSPACES_FN: &str =
     "def39973159c7f0483d8793a822b8dbb10d067e12c65455fcb4608459ba0234f";
 
-pub async fn fetch(options: &FetchOptions) -> ProviderResult {
+pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
     let timeout = &options.timeout;
     let id = ProviderId::OpenCode;
+    let api_key = resolve_api_key(account);
     let client = reqwest::Client::new();
-    let config = resolve_web_config(options.allow_browser_cookies);
+    let config = resolve_web_config(account, options.allow_browser_cookies);
+    let credentials_present = api_key.is_some() || config.is_some();
+    let mut last_source: Option<FetchSource> = None;
     let mut last_error: Option<String> = None;
 
+    if let Some(api_key) = api_key {
+        last_source = Some(FetchSource::ApiKey);
+        match fetch_api_usage(&client, &api_key.value, &api_key.source_label, timeout).await {
+            Ok(result) => return result,
+            Err(message) => last_error = Some(message),
+        }
+    }
+
     if let Some(config) = config {
+        last_source = Some(FetchSource::WebScrape);
         if let Some(cookie) = config.cookie_header.as_deref() {
             let workspace_id = match config.workspace_id.clone() {
                 Some(workspace) => Some(workspace),
@@ -63,24 +77,165 @@ pub async fn fetch(options: &FetchOptions) -> ProviderResult {
         }
     }
 
-    if let Some(result) = local_database_result(id) {
-        return result;
+    // A local database contains request costs, not the server-side Go quota.
+    // Once web credentials are configured, using it as a silent fallback makes
+    // a stale estimate look like the authoritative remaining amount.
+    if local_fallback_allowed(credentials_present) {
+        if let Some(result) = local_database_result(id) {
+            return result;
+        }
     }
 
+    let status = if credentials_present {
+        ProviderStatus::Unavailable
+    } else {
+        ProviderStatus::AuthRequired
+    };
+    let error = last_error.map_or_else(
+        || {
+            "Configure OpenCode Go: set OPENCODE_GO_API_KEY, connect the opencode-go key in ~/.local/share/opencode/auth.json, set workspace/cookie credentials, or pass --browser-cookies for a browser session".to_string()
+        },
+        |error| {
+            if credentials_present {
+                format!(
+                    "{}; local OpenCode history estimate was suppressed because it cannot represent the server-side Go quota",
+                    error
+                )
+            } else {
+                error
+            }
+        },
+    );
     ProviderResult {
         provider: id,
         name: OPENCODE_NAME.to_string(),
-        status: ProviderStatus::AuthRequired,
-        error: Some(last_error.unwrap_or_else(|| {
-            "Configure OpenCode Go: set OPENCODE_GO_WORKSPACE_ID + OPENCODE_GO_AUTH_COOKIE, create ~/.config/opencode-quota/opencode-go.json, or keep ~/.local/share/opencode/opencode.db available".into()
-        })),
+        status,
+        error: Some(error),
         plan: Some(OPENCODE_GO_PLAN.to_string()),
-        source: Some(FetchSource::WebScrape),
+        source: last_source,
         source_label: None,
         windows: vec![],
         credits: vec![],
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
+    }
+}
+
+fn local_fallback_allowed(credentials_present: bool) -> bool {
+    !credentials_present
+}
+
+struct ApiKey {
+    value: String,
+    source_label: String,
+}
+
+fn resolve_api_key(account: &AccountContext) -> Option<ApiKey> {
+    // Configured account settings first so several Go accounts can coexist.
+    if let Some(key) = account
+        .setting_str(&["api_key", "apiKey"])
+        .or_else(|| account.setting_env(&["api_key_env", "apiKeyEnv"]))
+    {
+        return Some(ApiKey {
+            value: key,
+            source_label: "configured api_key".to_string(),
+        });
+    }
+
+    if let Some(key) = read_env_trim(&["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]) {
+        return Some(ApiKey {
+            value: key,
+            source_label: "OPENCODE_GO_API_KEY".to_string(),
+        });
+    }
+
+    if let Some(key) = read_config_json(account)
+        .as_ref()
+        .and_then(|json| json.get("apiKey"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(ApiKey {
+            value: key.to_string(),
+            source_label: "~/.config/opencode-quota/opencode-go.json".to_string(),
+        });
+    }
+
+    let content = read_home_file(".local/share/opencode/auth.json")?;
+    let auth: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let key = auth
+        .get("opencode-go")
+        .and_then(|entry| entry.get("key"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    Some(ApiKey {
+        value: key.to_string(),
+        source_label: "~/.local/share/opencode/auth.json (opencode-go)".to_string(),
+    })
+}
+
+async fn fetch_api_usage(
+    client: &reqwest::Client,
+    api_key: &str,
+    source_label: &str,
+    timeout: &Arc<Duration>,
+) -> Result<ProviderResult, String> {
+    let response = client
+        .get(OPENCODE_GO_USAGE_URL)
+        .bearer_auth(api_key)
+        .header("Accept", "application/json")
+        .header("User-Agent", "remaining OpenCode Go quota")
+        .timeout(*timeout.as_ref())
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "OpenCode Go usage API request failed: {}",
+                network_error_message(&error)
+            )
+        })?;
+
+    let status = response.status();
+    let body = response.text().await.map_err(|error| {
+        format!(
+            "OpenCode Go usage API response could not be read: {}",
+            network_error_message(&error)
+        )
+    })?;
+    if !status.is_success() {
+        let detail = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .pointer("/error/message")
+                    .and_then(|message| message.as_str())
+                    .map(str::to_string)
+            });
+        return Err(match detail {
+            Some(detail) => format!(
+                "OpenCode Go usage API returned HTTP {}: {}",
+                status.as_u16(),
+                detail
+            ),
+            None => format!("OpenCode Go usage API returned HTTP {}", status.as_u16()),
+        });
+    }
+
+    let result = parse_usage_data(
+        &body,
+        ProviderId::OpenCode,
+        FetchSource::ApiKey,
+        Some(format!("{} ({})", OPENCODE_GO_USAGE_URL, source_label)),
+    );
+    if result.status == ProviderStatus::Available {
+        Ok(result)
+    } else {
+        Err(result
+            .error
+            .unwrap_or_else(|| "OpenCode Go usage API returned no quota windows".to_string()))
     }
 }
 
@@ -218,39 +373,82 @@ struct WebConfig {
     source_label: String,
 }
 
-fn resolve_web_config(allow_browser_cookies: bool) -> Option<WebConfig> {
-    let config = read_config_json();
-    let workspace_id = read_env_trim(&["OPENCODE_GO_WORKSPACE_ID", "OPENCODE_WORKSPACE_ID"])
+struct BrowserCookie {
+    header: String,
+    source_label: String,
+}
+
+fn local_midnight_ms(date: chrono::NaiveDate) -> i64 {
+    let naive = date.and_hms_opt(0, 0, 0).unwrap();
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map_or_else(
+            // A DST jump can make local midnight nonexistent; UTC midnight is
+            // close enough for these synthetic bucket boundaries.
+            || chrono::Utc.from_utc_datetime(&naive).timestamp_millis(),
+            |dt| dt.timestamp_millis(),
+        )
+}
+
+fn resolve_web_config(
+    account: &AccountContext,
+    allow_browser_cookies: bool,
+) -> Option<WebConfig> {
+    let config = read_config_json(account);
+    let configured_workspace = account
+        .setting_str(&["workspace_id", "workspaceId"])
         .or_else(|| {
             config
                 .as_ref()
                 .and_then(|json| json.get("workspaceId").and_then(|value| value.as_str()))
                 .map(str::to_string)
+        });
+    let environment_workspace =
+        read_env_trim(&["OPENCODE_GO_WORKSPACE_ID", "OPENCODE_WORKSPACE_ID"]);
+
+    let account_cookie = account
+        .setting_str(&["cookie_header", "cookieHeader", "auth_cookie", "authCookie"])
+        .or_else(|| account.setting_env(&["cookie_env", "cookieEnv"]));
+    let environment_cookie = read_env_trim(&["OPENCODE_GO_AUTH_COOKIE", "OPENCODE_AUTH_COOKIE"]);
+    let browser_cookie = allow_browser_cookies
+        .then(|| tokio::task::block_in_place(find_browser_cookie))
+        .flatten();
+    let (cookie_header, source_label, browser_cookie_selected) =
+        if let Some(cookie) = account_cookie {
+            (Some(cookie), "configured cookie".to_string(), false)
+        } else if let Some(cookie) = environment_cookie {
+            (Some(cookie), "environment auth cookie".to_string(), false)
+        } else if let Some(cookie) = browser_cookie {
+            (Some(cookie.header), cookie.source_label, true)
+        } else if let Some(cookie) = config
+            .as_ref()
+            .and_then(|json| json.get("authCookie").and_then(|value| value.as_str()))
+            .map(str::to_string)
+        {
+            (
+                Some(cookie),
+                "~/.config/opencode-quota/opencode-go.json".to_string(),
+                false,
+            )
+        } else {
+            (None, "workspace config".to_string(), false)
+        };
+
+    // A cookie imported from the browser must resolve its own workspace. A
+    // cached workspace ID from another login can otherwise pair with the new
+    // session and return a valid HTML page without the account's Go quota.
+    let workspace_id = environment_workspace
+        .or_else(|| {
+            (!browser_cookie_selected)
+                .then_some(configured_workspace)
+                .flatten()
         })
         .and_then(|value| normalize_workspace_id(&value));
-
-    let cookie_header = read_env_trim(&["OPENCODE_GO_AUTH_COOKIE", "OPENCODE_AUTH_COOKIE"])
-        .or_else(|| {
-            config
-                .as_ref()
-                .and_then(|json| json.get("authCookie").and_then(|value| value.as_str()))
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            allow_browser_cookies
-                .then(|| tokio::task::block_in_place(decrypt_chrome_cookie))
-                .flatten()
-        });
 
     if workspace_id.is_none() && cookie_header.is_none() {
         return None;
     }
-
-    let source_label = if cookie_header.is_some() {
-        "auth cookie".to_string()
-    } else {
-        "workspace config".to_string()
-    };
 
     Some(WebConfig {
         workspace_id,
@@ -259,9 +457,13 @@ fn resolve_web_config(allow_browser_cookies: bool) -> Option<WebConfig> {
     })
 }
 
-fn read_config_json() -> Option<serde_json::Value> {
-    let home = home_dir()?;
-    let config_path = home.join(".config/opencode-quota/opencode-go.json");
+fn read_config_json(account: &AccountContext) -> Option<serde_json::Value> {
+    // A configured account may point at another quota config file
+    // (`{"config_file": "~/other/opencode-go.json"}`).
+    let config_path = match account.setting_path(&["config_file", "configFile"]) {
+        Some(path) => path,
+        None => home_dir()?.join(".config/opencode-quota/opencode-go.json"),
+    };
     let content = std::fs::read_to_string(config_path).ok()?;
     serde_json::from_str(&content).ok()
 }
@@ -351,6 +553,65 @@ fn decrypt_chrome_cookie() -> Option<String> {
     }
 }
 
+fn find_browser_cookie() -> Option<BrowserCookie> {
+    find_firefox_cookie().or_else(|| {
+        decrypt_chrome_cookie().map(|cookie| BrowserCookie {
+            header: format!("auth={}", cookie),
+            source_label: "Chrome cookie (opencode.ai)".to_string(),
+        })
+    })
+}
+
+fn find_firefox_cookie() -> Option<BrowserCookie> {
+    let home = home_dir()?;
+    let profiles_dirs = [
+        home.join(".mozilla/firefox"),
+        home.join("snap/firefox/common/.mozilla/firefox"),
+    ];
+
+    for profiles_dir in &profiles_dirs {
+        let Ok(entries) = std::fs::read_dir(profiles_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let cookies_db = entry.path().join("cookies.sqlite");
+            if !cookies_db.exists() {
+                continue;
+            }
+            let Some(temporary) = copy_cookie_database(&cookies_db) else {
+                continue;
+            };
+            let conn = rusqlite::Connection::open_with_flags(
+                &temporary.0,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .ok();
+            let Some(conn) = conn else {
+                continue;
+            };
+            let cookie: Result<String, _> = conn.query_row(
+                "SELECT value FROM moz_cookies WHERE host IN ('opencode.ai', '.opencode.ai') AND name='auth' ORDER BY expiry DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            );
+            if let Ok(cookie) = cookie {
+                let cookie = cookie.trim();
+                if !cookie.is_empty() {
+                    return Some(BrowserCookie {
+                        header: format!("auth={}", cookie),
+                        source_label: format!(
+                            "Firefox cookie ({})",
+                            entry.file_name().to_string_lossy()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
 struct TemporaryCookieDatabase(PathBuf);
 
 impl Drop for TemporaryCookieDatabase {
@@ -432,6 +693,7 @@ fn local_database_result(id: ProviderId) -> Option<ProviderResult> {
         windows,
         credits: vec![],
         metrics,
+        account: None,
         fetched_at: chrono::Local::now(),
     })
 }
@@ -458,30 +720,24 @@ fn local_database_usage(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let now = chrono::Utc::now();
+    // Calendar buckets use the local timezone so spend near a week/month
+    // boundary matches what the user sees in locally rendered timestamps.
+    let now = chrono::Local::now();
+    let now_ms = now.timestamp_millis();
     let session_start_ms = now_ms - 5 * 60 * 60 * 1000;
     let week_start_date =
         now.date_naive() - chrono::Duration::days(i64::from(now.weekday().num_days_from_monday()));
-    let week_start = chrono::Utc
-        .from_utc_datetime(&week_start_date.and_hms_opt(0, 0, 0).unwrap())
-        .timestamp_millis();
-    let week_end = week_start + 7 * 24 * 60 * 60 * 1000;
-    let month_start = chrono::Utc
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .single()
-        .unwrap()
-        .timestamp_millis();
+    let week_start = local_midnight_ms(week_start_date);
+    let week_end = local_midnight_ms(week_start_date + chrono::Duration::days(7));
+    let month_start =
+        local_midnight_ms(chrono::NaiveDate::from_ymd_opt(now.year(), now.month(), 1).unwrap());
     let (next_year, next_month) = if now.month() == 12 {
         (now.year() + 1, 1)
     } else {
         (now.year(), now.month() + 1)
     };
-    let month_end = chrono::Utc
-        .with_ymd_and_hms(next_year, next_month, 1, 0, 0, 0)
-        .single()
-        .unwrap()
-        .timestamp_millis();
+    let month_end =
+        local_midnight_ms(chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap());
 
     let sum = |start: i64, end: i64| {
         rows.iter()
@@ -550,7 +806,11 @@ fn local_cost_window(
     cost_limit: f64,
     resets_at_epoch: i64,
 ) -> QuotaWindow {
-    let used_percent = (used_cost / cost_limit * 100.0).clamp(0.0, 100.0);
+    let used_percent = if used_cost.abs() < f64::EPSILON {
+        0.0
+    } else {
+        (used_cost / cost_limit * 100.0).clamp(0.0, 100.0)
+    };
     QuotaWindow {
         wtype,
         label: label.to_string(),
@@ -658,6 +918,7 @@ fn parse_usage_data(
             windows: vec![],
             credits: vec![],
             metrics: vec![],
+            account: None,
             fetched_at: chrono::Local::now(),
         };
     }
@@ -718,6 +979,7 @@ fn parse_usage_data(
         windows,
         credits: vec![],
         metrics: vec![],
+        account: None,
         fetched_at: chrono::Local::now(),
     }
 }
@@ -876,18 +1138,9 @@ fn parse_window_value(value: &serde_json::Value) -> Option<(f64, u64)> {
                 "reset_seconds",
             ],
         )
-        .or_else(|| {
-            first_i64_obj(object, &["resetAt", "reset_at", "resetsAt", "resets_at"]).map(|epoch| {
-                let epoch = if epoch > 10_000_000_000 {
-                    epoch / 1000
-                } else {
-                    epoch
-                };
-                (epoch - chrono::Utc::now().timestamp()).max(0)
-            })
-        })?;
+        .or_else(|| first_reset_at(object, &["resetAt", "reset_at", "resetsAt", "resets_at"]))?;
         let percent = percent?;
-        let percent = if (0.0..=1.0).contains(&percent) {
+        let percent = if (0.0..1.0).contains(&percent) {
             percent * 100.0
         } else {
             percent
@@ -895,6 +1148,35 @@ fn parse_window_value(value: &serde_json::Value) -> Option<(f64, u64)> {
         return Some((percent.clamp(0.0, 100.0), reset.max(0) as u64));
     }
     None
+}
+
+fn first_reset_at(
+    object: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<i64> {
+    keys.iter()
+        .find_map(|key| object.get(*key).and_then(reset_at_value))
+}
+
+fn reset_at_value(value: &serde_json::Value) -> Option<i64> {
+    if let Some(epoch) = value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
+        .or_else(|| value.as_f64().map(|value| value.round() as i64))
+        .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+    {
+        let epoch = if epoch > 10_000_000_000 {
+            epoch / 1000
+        } else {
+            epoch
+        };
+        return Some((epoch - chrono::Utc::now().timestamp()).max(0));
+    }
+
+    let timestamp = value
+        .as_str()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value.trim()).ok())?;
+    Some((timestamp.timestamp() - chrono::Utc::now().timestamp()).max(0))
 }
 
 fn collect_window_candidates(
@@ -1026,6 +1308,37 @@ mod tests {
     }
 
     #[test]
+    fn parses_current_opencode_go_usage_api_response() {
+        let rolling_reset = (chrono::Utc::now() + chrono::Duration::seconds(3600)).to_rfc3339();
+        let weekly_reset = (chrono::Utc::now() + chrono::Duration::seconds(7200)).to_rfc3339();
+        let monthly_reset = (chrono::Utc::now() + chrono::Duration::seconds(10_800)).to_rfc3339();
+        let payload = serde_json::json!({
+            "usage": {
+                "rolling": {"status": "ok", "percent": 12, "resetsAt": rolling_reset},
+                "weekly": {"status": "ok", "percent": 34, "resetsAt": weekly_reset},
+                "monthly": {"status": "ok", "percent": 56, "resetsAt": monthly_reset}
+            }
+        });
+
+        let parsed = parse_usage_json(&payload.to_string()).unwrap();
+        assert_eq!(parsed.0.map(|window| window.0), Some(12.0));
+        assert_eq!(parsed.1.map(|window| window.0), Some(34.0));
+        assert_eq!(parsed.2.map(|window| window.0), Some(56.0));
+        assert!(parsed.0.unwrap().1 >= 3598);
+        assert!(parsed.1.unwrap().1 >= 7198);
+        assert!(parsed.2.unwrap().1 >= 10_798);
+    }
+
+    #[test]
+    fn whole_percent_one_is_not_treated_as_fraction() {
+        let value = serde_json::json!({"usagePercent": 1.0, "resetInSec": 3600});
+        assert_eq!(parse_window_value(&value), Some((1.0, 3600)));
+
+        let fraction = serde_json::json!({"usagePercent": 0.25, "resetInSec": 3600});
+        assert_eq!(parse_window_value(&fraction), Some((25.0, 3600)));
+    }
+
+    #[test]
     fn combines_windows_from_sibling_objects() {
         let text = include_str!("../../tests/fixtures/opencode/sibling-windows.json");
 
@@ -1074,5 +1387,24 @@ mod tests {
         assert_eq!(window.used_percent, Some(25.0));
         assert!(!window.has_real_remaining);
         assert!(window.is_synthetic);
+    }
+
+    #[test]
+    fn local_zero_cost_does_not_emit_negative_zero() {
+        let window = local_cost_window("5h", WindowType::FiveHours, -0.0, 12.0, 1234);
+
+        assert_eq!(window.used_percent, Some(0.0));
+        assert_eq!(window.used_percent.unwrap().to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn configured_web_usage_never_falls_back_to_local_estimate() {
+        assert!(!local_fallback_allowed(true));
+        assert!(local_fallback_allowed(false));
+    }
+
+    #[test]
+    fn api_credentials_also_suppress_local_estimate() {
+        assert!(!local_fallback_allowed(true));
     }
 }
