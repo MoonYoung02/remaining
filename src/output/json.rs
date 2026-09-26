@@ -108,10 +108,18 @@ fn results_json(results: &[ProviderResult]) -> Value {
     let arr: Vec<Value> = results
         .iter()
         .map(|r| {
+            let blocked = crate::engine::blocking::blocked_by(r.provider, &r.windows);
             let windows: Vec<Value> = r
                 .windows
                 .iter()
-                .map(|w| window_json(r.provider, w))
+                .zip(&blocked)
+                .map(|(w, blocker)| {
+                    let mut obj = window_json(r.provider, w);
+                    if let Some(index) = blocker {
+                        obj["blocked_by"] = json!(r.windows[*index].label);
+                    }
+                    obj
+                })
                 .collect();
             let credits: Vec<Value> = r.credits.iter().map(credit_json).collect();
             let metrics: Vec<Value> = r.metrics.iter().map(metric_json).collect();

@@ -90,7 +90,8 @@ pub fn display_result(result: &ProviderResult, use_color: bool) -> usize {
         return lines;
     }
 
-    for window in &result.windows {
+    let blocked = crate::engine::blocking::blocked_by(result.provider, &result.windows);
+    for (window, blocker) in result.windows.iter().zip(&blocked) {
         let Some(pct) = window.used_percent else {
             let reset_str = format_reset(window);
             let reset_display = if reset_str.is_empty() {
@@ -106,7 +107,9 @@ pub fn display_result(result: &ProviderResult, use_color: bool) -> usize {
             continue;
         };
         let pct_label = format_percent(pct);
-        let (bar_color, pct_str) = if pct >= 90.0 {
+        let (bar_color, pct_str) = if blocker.is_some() {
+            (&dim, dim.apply_to(format!("{}%", pct_label)))
+        } else if pct >= 90.0 {
             (&red, red.apply_to(format!("{}%", pct_label)))
         } else if pct >= 70.0 {
             (&yellow, yellow.apply_to(format!("{}%", pct_label)))
@@ -114,7 +117,15 @@ pub fn display_result(result: &ProviderResult, use_color: bool) -> usize {
             (&green, green.apply_to(format!("{}%", pct_label)))
         };
 
-        let reset_str = format_reset(window);
+        let mut reset_str = format_reset(window);
+        if let Some(index) = blocker {
+            let note = format!("blocked: {} used up", result.windows[*index].label);
+            reset_str = if reset_str.is_empty() {
+                note
+            } else {
+                format!("{} · {}", reset_str, note)
+            };
+        }
 
         if use_color {
             let reset_display = if reset_str.is_empty() {

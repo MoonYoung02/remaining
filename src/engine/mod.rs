@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod blocking;
 pub mod registry;
 pub mod snapshot;
 

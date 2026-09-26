@@ -179,6 +179,16 @@ function groupedWindows(windows) {
     return groups;
 }
 
+// Grey for a window another exhausted window makes unusable (`blocked_by`);
+// its own percentage stays as the provider reported it.
+function windowTone(window) {
+    return window?.blocked_by ? 'unknown' : toneForRemaining(remainingPercent(window));
+}
+
+function blockedText(window) {
+    return window?.blocked_by ? `Blocked: ${window.blocked_by} used up` : null;
+}
+
 function toneForRemaining(value) {
     if (value === null || value === undefined || Number.isNaN(value))
         return 'unknown';
@@ -520,7 +530,7 @@ class Meter extends St.DrawingArea {
 
 const ProgressBar = GObject.registerClass(
 class ProgressBar extends St.Bin {
-    _init(percent, compact = false) {
+    _init(percent, compact = false, tone = null) {
         super._init({
             style_class: compact
                 ? 'remaining-progress-track remaining-progress-track-compact'
@@ -536,7 +546,7 @@ class ProgressBar extends St.Bin {
             style_class: [
                 'remaining-progress-fill',
                 compact ? 'remaining-progress-fill-compact' : '',
-                'remaining-fill-' + toneForRemaining(this._percent),
+                'remaining-fill-' + (tone ?? toneForRemaining(this._percent)),
             ].filter(Boolean).join(' '),
         });
         this.set_child(this._fill);
@@ -1782,15 +1792,21 @@ class RemainingIndicator extends PanelMenu.Button {
             {x_expand: true}
         ));
         const remaining = remainingPercent(window);
+        const tone = windowTone(window);
         top.add_child(textLabel(
             percentText(remaining),
-            'remaining-provider-summary-metric-value remaining-text-' +
-                toneForRemaining(remaining)
+            'remaining-provider-summary-metric-value remaining-text-' + tone
         ));
         metric.add_child(top);
-        metric.add_child(new ProgressBar(remaining, true));
+        metric.add_child(new ProgressBar(remaining, true, tone));
         const reset = shortResetText(window);
-        if (reset) {
+        if (window.blocked_by) {
+            metric.add_child(textLabel(
+                'Blocked',
+                'remaining-provider-summary-reset remaining-text-unknown',
+                {x_expand: true}
+            ));
+        } else if (reset) {
             metric.add_child(textLabel(
                 '↻ ' + reset,
                 'remaining-provider-summary-reset',
@@ -1932,7 +1948,7 @@ class RemainingIndicator extends PanelMenu.Button {
 
     _windowTile(window, label, compact = false) {
         const remaining = remainingPercent(window);
-        const tone = toneForRemaining(remaining);
+        const tone = windowTone(window);
         const tile = new St.BoxLayout({
             vertical: true,
             style_class: compact
@@ -1954,8 +1970,16 @@ class RemainingIndicator extends PanelMenu.Button {
             'remaining-window-percent remaining-text-' + tone
         ));
         tile.add_child(top);
-        tile.add_child(new ProgressBar(remaining, compact));
+        tile.add_child(new ProgressBar(remaining, compact, tone));
 
+        const blocked = blockedText(window);
+        if (blocked) {
+            tile.add_child(textLabel(
+                blocked,
+                'remaining-window-detail remaining-text-unknown',
+                {x_expand: true}
+            ));
+        }
         const amount = windowAmountText(window);
         if (amount) {
             tile.add_child(textLabel(

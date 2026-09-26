@@ -49,7 +49,11 @@
             "limit_units": { "type": ["integer", "null"] },
             "unit": { "type": "string", "enum": ["percent", "tokens", "credits", "requests", "minutes", "usd", "units"] },
             "resets_at": { "type": "string" },
-            "resets_at_epoch": { "type": "integer" }
+            "resets_at_epoch": { "type": "integer" },
+            "blocked_by": {
+              "type": "string",
+              "description": "Label of an exhausted window that makes this one unusable until it resets; the window's own percentages stay as reported"
+            }
           }
         }
       },

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Marked quota windows that an exhausted window makes unusable (e.g. Devin daily 96% while weekly is used up): JSON `blocked_by`, a table note, and a grey bar with a "Blocked" note in the GNOME menu. Reported percentages are unchanged; model-scoped limits, Z.ai tool calls and Antigravity model groups only block their own pool.
 - Fixed Devin and Antigravity showing an exhausted quota window as missing or unknown: proto3 JSON omits a zero remaining value, so a window with a reset time but no percentage now reads as 0% remaining (Devin on extra usage previously showed only the daily window).
 - Added the Devin provider: Devin CLI session credentials (`~/.local/share/devin/credentials.toml`, `DEVIN_API_TOKEN`) query the account service for daily and weekly quota percentages, credit balances, and the on-demand balance.
 - Added `remaining account add|list|login|remove` for any number of Claude accounts: each signs in once into its own `CLAUDE_CONFIG_DIR`, gets a `claude-<name>` launcher, and is refreshed by `remaining`; Claude Code's own login is read-only and merged with the matching account by account/organization UUID.
