@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed Devin and Antigravity showing an exhausted quota window as missing or unknown: proto3 JSON omits a zero remaining value, so a window with a reset time but no percentage now reads as 0% remaining (Devin on extra usage previously showed only the daily window).
 - Added the Devin provider: Devin CLI session credentials (`~/.local/share/devin/credentials.toml`, `DEVIN_API_TOKEN`) query the account service for daily and weekly quota percentages, credit balances, and the on-demand balance.
 - Added `remaining account add|list|login|remove` for any number of Claude accounts: each signs in once into its own `CLAUDE_CONFIG_DIR`, gets a `claude-<name>` launcher, and is refreshed by `remaining`; Claude Code's own login is read-only and merged with the matching account by account/organization UUID.
 - Added a stable per-account `key` to JSON output; the GNOME extension selects and pins accounts by key, shows the account in panel labels, refreshes when the account config changes, and has an Add account button.

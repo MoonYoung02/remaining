@@ -266,10 +266,20 @@ pub fn parse_quota_summary(
                         continue;
                     }
 
+                    let reset_time_str = bucket
+                        .get("resetTime")
+                        .or_else(|| bucket.get("reset_time"))
+                        .and_then(Value::as_str);
+
+                    let resets_at_epoch = reset_time_str.and_then(parse_reset_epoch);
+
+                    // proto3 JSON omits a zero `remainingFraction`: a bucket
+                    // with a reset time but no fraction is used up.
                     let remaining_fraction = bucket
                         .get("remainingFraction")
                         .or_else(|| bucket.get("remaining_fraction"))
                         .and_then(Value::as_f64)
+                        .or_else(|| reset_time_str.map(|_| 0.0))
                         .map(|f| f.clamp(0.0, 1.0));
 
                     let used_percent =
@@ -277,13 +287,6 @@ pub fn parse_quota_summary(
                     let remaining = remaining_fraction
                         .map(|frac| (frac * 100.0).round() as i64)
                         .unwrap_or(0);
-
-                    let reset_time_str = bucket
-                        .get("resetTime")
-                        .or_else(|| bucket.get("reset_time"))
-                        .and_then(Value::as_str);
-
-                    let resets_at_epoch = reset_time_str.and_then(parse_reset_epoch);
 
                     windows.push(QuotaWindow {
                         wtype,
@@ -377,5 +380,21 @@ pub(crate) mod tests {
             .expect("Claude/GPT 5-hour window");
         assert_eq!(claude_5h.wtype, WindowType::FiveHours);
         assert_eq!(claude_5h.remaining, 100);
+    }
+
+    #[test]
+    fn bucket_without_fraction_but_with_reset_time_is_exhausted() {
+        let body = serde_json::json!({"response": {"groups": [{
+            "displayName": "Gemini Models",
+            "buckets": [{
+                "bucketId": "gemini-5h",
+                "window": "5h",
+                "resetTime": "2026-09-05T11:31:14Z"
+            }]
+        }]}});
+        let result = parse_quota_summary(&body, None, "Language Server".to_string());
+        assert_eq!(result.windows.len(), 1);
+        assert_eq!(result.windows[0].used_percent, Some(100.0));
+        assert_eq!(result.windows[0].remaining, 0);
     }
 }

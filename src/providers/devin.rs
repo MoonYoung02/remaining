@@ -349,6 +349,10 @@ fn parse_user_status(body: &Value, credentials: &DevinCredentials) -> ProviderRe
 }
 
 /// Devin reports quota as a *remaining* percentage; invert it for used%.
+///
+/// The response is proto3 JSON, which omits fields at their zero value: an
+/// exhausted window arrives as a reset time without a percentage. A window
+/// whose reset time is present therefore counts as 0% remaining.
 fn quota_window(
     plan_status: &Value,
     remaining_keys: &[&str],
@@ -356,7 +360,9 @@ fn quota_window(
     label: &str,
     wtype: WindowType,
 ) -> Option<QuotaWindow> {
-    let remaining_percent = first_number(plan_status, remaining_keys)?;
+    let resets_at_epoch = first_epoch(plan_status, reset_keys);
+    let remaining_percent =
+        first_number(plan_status, remaining_keys).or_else(|| resets_at_epoch.map(|_| 0.0))?;
     let used_percent = (100.0 - remaining_percent).clamp(0.0, 100.0);
     Some(QuotaWindow {
         wtype,
@@ -364,7 +370,7 @@ fn quota_window(
         used_percent: Some(used_percent),
         limit: 100,
         remaining: remaining_percent.clamp(0.0, 100.0).round() as i64,
-        resets_at_epoch: first_epoch(plan_status, reset_keys),
+        resets_at_epoch,
         resets_at_str: None,
         has_real_remaining: false,
         is_synthetic: false,
@@ -563,6 +569,37 @@ mod tests {
         let weekly = &result.windows[1];
         assert_eq!(weekly.wtype, WindowType::Weekly);
         assert_eq!(weekly.used_percent, Some(41.0));
+    }
+
+    #[test]
+    fn omitted_percentage_with_a_reset_time_is_an_exhausted_window() {
+        // Live response while running on overage: weekly quota used up, so
+        // proto3 JSON drops `weeklyQuotaRemainingPercent` (= 0).
+        let body = serde_json::json!({"userStatus": {"planStatus": {
+            "planInfo": {"planName": "Pro"},
+            "dailyQuotaRemainingPercent": 96,
+            "overageBalanceMicros": "6552422",
+            "dailyQuotaResetAtUnix": "1790496000",
+            "weeklyQuotaResetAtUnix": "1790496000"
+        }}});
+        let result = parse_user_status(&body, &credentials());
+        assert_eq!(result.windows.len(), 2);
+        let weekly = &result.windows[1];
+        assert_eq!(weekly.wtype, WindowType::Weekly);
+        assert_eq!(weekly.used_percent, Some(100.0));
+        assert_eq!(weekly.remaining, 0);
+        assert_eq!(weekly.resets_at_epoch, Some(1_790_496_000));
+    }
+
+    #[test]
+    fn window_without_percentage_or_reset_time_is_not_reported() {
+        let body = serde_json::json!({"planStatus": {
+            "dailyQuotaRemainingPercent": 50,
+            "dailyQuotaResetAtUnix": "1790496000"
+        }});
+        let result = parse_user_status(&body, &credentials());
+        assert_eq!(result.windows.len(), 1);
+        assert_eq!(result.windows[0].wtype, WindowType::Daily);
     }
 
     #[test]
