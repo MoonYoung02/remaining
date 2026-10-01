@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added Antigravity fallbacks for when no Language Server answers: the quota the agy statusline caches in `/tmp/agy_live_quota.json` (used while under two minutes old) and `agy --print /usage`. The parser reads the statusline `quota` map and the structured `command.data` groups of the CLI output (its `response` is a text table), the Language Server probe sends a CSRF token from `ANTIGRAVITY_CSRF_TOKEN` or the account's `csrf_token`, and Gemini windows sort first.
 - Marked quota windows that an exhausted window makes unusable (e.g. Devin daily 96% while weekly is used up): JSON `blocked_by`, a table note, and a grey bar with a "Blocked" note in the GNOME menu. Reported percentages are unchanged; model-scoped limits, Z.ai tool calls and Antigravity model groups only block their own pool.
 - Fixed Devin and Antigravity showing an exhausted quota window as missing or unknown: proto3 JSON omits a zero remaining value, so a window with a reset time but no percentage now reads as 0% remaining (Devin on extra usage previously showed only the daily window).
 - Added the Devin provider: Devin CLI session credentials (`~/.local/share/devin/credentials.toml`, `DEVIN_API_TOKEN`) query the account service for daily and weekly quota percentages, credit balances, and the on-demand balance.
