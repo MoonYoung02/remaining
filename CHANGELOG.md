@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bounded the `agy --print /usage` probe: it runs in its own process group that is killed when it finishes or `--timeout` passes, gets `AGY_STATUSLINE_NESTED=1` so a statusline that falls back to `remaining` does not call it again, and sees a no-op `xdg-open` so a logged-out agy cannot open login pages. Offline, the remaining → agy → statusline → remaining loop had filled the GNOME Shell cgroup with thousands of processes and OAuth tabs until systemd-oomd killed the session.
 - Added Antigravity fallbacks for when no Language Server answers: the quota the agy statusline caches in `/tmp/agy_live_quota.json` (used while under two minutes old) and `agy --print /usage`. The parser reads the statusline `quota` map and the structured `command.data` groups of the CLI output (its `response` is a text table), the Language Server probe sends a CSRF token from `ANTIGRAVITY_CSRF_TOKEN` or the account's `csrf_token`, and Gemini windows sort first.
 - Marked quota windows that an exhausted window makes unusable (e.g. Devin daily 96% while weekly is used up): JSON `blocked_by`, a table note, and a grey bar with a "Blocked" note in the GNOME menu. Reported percentages are unchanged; model-scoped limits, Z.ai tool calls and Antigravity model groups only block their own pool.
 - Fixed Devin and Antigravity showing an exhausted quota window as missing or unknown: proto3 JSON omits a zero remaining value, so a window with a reset time but no percentage now reads as 0% remaining (Devin on extra usage previously showed only the daily window).

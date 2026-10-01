@@ -7,8 +7,12 @@ use crate::utils::{find_home_file, read_home_file};
 use regex_lite::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const ANTIGRAVITY_RPC_PATH: &str =
     "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
@@ -67,7 +71,7 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
     }
 
     // 3. Try Antigravity CLI print mode (`agy --output-format json --print "/usage"`)
-    if let Some(cli_res) = try_fetch_via_cli().await {
+    if let Some(cli_res) = try_fetch_via_cli(*options.timeout).await {
         return cli_res;
     }
 
@@ -138,20 +142,13 @@ fn find_agy_binary() -> Option<PathBuf> {
     Some(PathBuf::from("agy"))
 }
 
-async fn try_fetch_via_cli() -> Option<ProviderResult> {
+async fn try_fetch_via_cli(timeout: Duration) -> Option<ProviderResult> {
     let agy_bin = find_agy_binary()?;
 
     tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new(&agy_bin)
-            .args(["--output-format", "json", "--print", "/usage"])
-            .output()
-            .ok()?;
+        let stdout = run_agy_usage(&agy_bin, timeout)?;
 
-        if !output.status.success() {
-            return None;
-        }
-
-        let body: Value = serde_json::from_slice(&output.stdout).ok()?;
+        let body: Value = serde_json::from_slice(&stdout).ok()?;
         let parsed = parse_quota_summary(
             &body,
             Some("Antigravity".to_string()),
@@ -159,7 +156,7 @@ async fn try_fetch_via_cli() -> Option<ProviderResult> {
         );
 
         if parsed.status == ProviderStatus::Available {
-            let _ = std::fs::write(LIVE_QUOTA_CACHE_PATH, &output.stdout);
+            let _ = std::fs::write(LIVE_QUOTA_CACHE_PATH, &stdout);
             Some(parsed)
         } else {
             None
@@ -167,6 +164,82 @@ async fn try_fetch_via_cli() -> Option<ProviderResult> {
     })
     .await
     .ok()?
+}
+
+/// Set for agy so a statusline that falls back to `remaining` does not call it
+/// again: remaining -> agy -> statusline -> remaining -> agy ... grows without
+/// bound whenever agy cannot log in.
+const AGY_NESTED_ENV: &str = "AGY_STATUSLINE_NESTED";
+
+/// Runs `agy --print /usage` as a background probe and returns its stdout on
+/// success. A logged-out agy opens a login page and waits for it, so the probe
+/// gets a PATH whose `xdg-open` does nothing, and its whole process group is
+/// killed once the probe is done or `timeout` passes.
+fn run_agy_usage(agy_bin: &Path, timeout: Duration) -> Option<Vec<u8>> {
+    let mut command = Command::new(agy_bin);
+    command
+        .args(["--output-format", "json", "--print", "/usage"])
+        .env(AGY_NESTED_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if let Some(path) = path_without_browser() {
+        command.env("PATH", path);
+    }
+
+    let mut child = command.spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut stdout = Vec::new();
+        let _ = pipe.read_to_end(&mut stdout);
+        stdout
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => break None,
+        }
+    };
+
+    // agy leaves helpers in its group that would otherwise keep running (and
+    // keep the stdout pipe open).
+    let pgid = child.id() as libc::pid_t;
+    // SAFETY: kill(2) with a negative pid only signals that process group.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+    let _ = child.wait();
+    let stdout = reader.join().ok()?;
+
+    status.filter(|status| status.success()).map(|_| stdout)
+}
+
+/// PATH with a directory in front whose `xdg-open` exits without opening
+/// anything.
+fn path_without_browser() -> Option<String> {
+    const SCRIPT: &str =
+        "#!/bin/sh\n# remaining: a background quota probe must not open a browser.\nexit 1\n";
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("remaining").join("no-browser");
+    let script = dir.join("xdg-open");
+
+    if std::fs::read_to_string(&script).ok().as_deref() != Some(SCRIPT) {
+        std::fs::create_dir_all(&dir).ok()?;
+        let temporary = dir.join(format!(".xdg-open.{}", std::process::id()));
+        std::fs::write(&temporary, SCRIPT).ok()?;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).ok()?;
+        std::fs::rename(&temporary, &script).ok()?;
+    }
+
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    Some(format!("{}:{}", dir.display(), inherited))
 }
 
 fn discover_language_server_urls(account: &AccountContext) -> Vec<String> {

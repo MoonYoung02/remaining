@@ -1371,6 +1371,7 @@ dependencies = [
  "dirs",
  "hmac",
  "jsonschema",
+ "libc",
  "pbkdf2",
  "regex-lite",
  "reqwest",
