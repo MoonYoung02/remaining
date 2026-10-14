@@ -76,19 +76,21 @@ impl CredentialSource {
     }
 
     /// Claude Code's current login: `$CLAUDE_CONFIG_DIR` or `~/.claude`.
+    ///
+    /// A `CLAUDE_CONFIG_DIR` inside `remaining`'s account dirs comes from a
+    /// session started for a named account, which is checked on its own; the
+    /// default login then stays `~/.claude` instead of turning into a twin of
+    /// that account and dropping `~/.claude` from the results.
     fn ambient(account_name: Option<String>) -> Self {
         let home = crate::utils::home_dir().unwrap_or_default();
-        match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
-            Some(dir) => {
-                let dir = PathBuf::from(dir);
-                Self {
-                    credentials: dir.join(".credentials.json"),
-                    metadata: Some(dir.join(".claude.json")),
-                    label: accounts::collapse_home(&dir),
-                    owned: false,
-                    account_name,
-                }
-            }
+        match ambient_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR")) {
+            Some(dir) => Self {
+                credentials: dir.join(".credentials.json"),
+                metadata: Some(dir.join(".claude.json")),
+                label: accounts::collapse_home(&dir),
+                owned: false,
+                account_name,
+            },
             None => Self {
                 credentials: home.join(".claude/.credentials.json"),
                 metadata: Some(home.join(".claude.json")),
@@ -105,6 +107,15 @@ impl CredentialSource {
             _ => "Run `claude` to sign in again.".to_string(),
         }
     }
+}
+
+/// The `CLAUDE_CONFIG_DIR` that names Claude Code's default login, or `None`
+/// for `~/.claude`. See [`CredentialSource::ambient`].
+fn ambient_config_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| !accounts::is_managed_path(ProviderId::Claude, dir))
 }
 
 /// `.claude.json` for a config dir. Claude Code keeps it inside the dir when
@@ -252,7 +263,7 @@ async fn fetch_usage(
                 source.relogin_hint()
             )
         } else {
-            "Claude Code login token is expired. Run `claude` once to refresh it.".to_string()
+            "Claude Code login token is expired. Run `claude` once to refresh it, or let `remaining` refresh it with `\"refresh\": true` on the account in the config.".to_string()
         };
         return (
             auth_result(
@@ -1052,6 +1063,20 @@ mod tests {
             settings: serde_json::json!({"config_dir": "/opt/somewhere/claude", "refresh": true}),
         };
         assert!(CredentialSource::resolve(&opted_in).owned);
+    }
+
+    #[test]
+    fn managed_config_dir_does_not_replace_the_default_login() {
+        assert_eq!(ambient_config_dir(None), None);
+        assert_eq!(ambient_config_dir(Some("".into())), None);
+        assert_eq!(
+            ambient_config_dir(Some("/opt/somewhere/claude".into())),
+            Some(PathBuf::from("/opt/somewhere/claude"))
+        );
+        let managed = accounts::managed_root(ProviderId::Claude)
+            .unwrap()
+            .join("team");
+        assert_eq!(ambient_config_dir(Some(managed.into_os_string())), None);
     }
 
     #[test]
