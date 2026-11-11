@@ -367,6 +367,19 @@ function windowAmountText(window) {
     return null;
 }
 
+// Leave room between the content and the scrollbar only while the scrollbar
+// shows, so the menu stays symmetric when everything fits.
+function trackScrollbarGap(scroll, content) {
+    const update = () => {
+        if (scroll.vscrollbar_visible)
+            content.add_style_class_name('remaining-scroll-gap');
+        else
+            content.remove_style_class_name('remaining-scroll-gap');
+    };
+    scroll.connect('notify::vscrollbar-visible', update);
+    update();
+}
+
 function creditValueText(credit) {
     const unit = credit?.unit ?? 'units';
     if (unit === 'credits' && credit?.remaining === 1 && credit?.total === 1)
@@ -1394,6 +1407,7 @@ class RemainingIndicator extends PanelMenu.Button {
             content.add_child(this._providerDetail(selected));
 
         scroll.set_child(content);
+        trackScrollbarGap(scroll, content);
         this._root.add_child(scroll);
     }
 
@@ -1591,6 +1605,7 @@ class RemainingIndicator extends PanelMenu.Button {
         content.add_child(access);
 
         scroll.set_child(content);
+        trackScrollbarGap(scroll, content);
         return scroll;
     }
 
@@ -2143,9 +2158,7 @@ class RemainingIndicator extends PanelMenu.Button {
                     list.add_child(this._detailRow({
                         label: credit.label ?? 'Credit',
                         value: creditValueText(credit),
-                        meta: [credit.source, expiryText(credit.expires_at_epoch)]
-                            .filter(Boolean)
-                            .join(' · '),
+                        meta: expiryText(credit.expires_at_epoch) ?? '',
                     }));
                 }
                 return list;

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- GNOME menu scrolling: the content keeps a 12px gap from the scrollbar while it shows (and none when everything fits), and the scrolled list fades out at the top and bottom edges instead of being cut flat under the header. Reset credit rows show only the expiry, not the account path the header already shows.
 - Claude limit-reset grants now show up as credits (CLI, JSON and the GNOME menu, whose panel is now titled "Reset credits"): the usage request adds `?cedar_ember=1` and identifies as `claude-cli`, because the server leaves the grant list empty (`ineligible_reason: "surface"`) for any other User-Agent. Labels name the windows a reset clears, e.g. `Reset 5h + Weekly (Fable)`.
 - Stopped cancelled refreshes from orphaning the agy probe: the GNOME extension now stops `remaining` with SIGTERM (SIGKILL only after 3 seconds), `remaining` kills its running agy process groups on SIGTERM or Ctrl+C (exit codes 143 and 130, also outside `--watch`), and agy gets SIGKILL through `PR_SET_PDEATHSIG` if `remaining` dies anyway. Locking the screen, toggling a setting or the 30-second watchdog used to leave agy running in the GNOME Shell cgroup, offline waiting for its login page indefinitely.
 - The GNOME extension uses the provider list `remaining` prints even when it exits 1 (no provider available), so offline the panel shows each provider's error instead of the last numbers from before the network went away, and the menu shows the reason when an update fails while older data stays on screen.

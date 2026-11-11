@@ -22,6 +22,12 @@
 
 .remaining-menu-scroll {
   max-height: 760px;
+  -st-vfade-offset: 24px;
+}
+
+.remaining-menu-content.remaining-scroll-gap,
+.remaining-settings-content.remaining-scroll-gap {
+  padding-right: 12px;
 }
 
 .remaining-menu-content {
