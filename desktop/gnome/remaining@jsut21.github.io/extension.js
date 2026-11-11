@@ -2130,7 +2130,7 @@ class RemainingIndicator extends PanelMenu.Button {
 
         return this._collapsiblePanel({
             key: providerKey(provider) + '|credits',
-            title: 'Full reset credits',
+            title: 'Reset credits',
             summary,
             iconName: 'document-properties-symbolic',
             bodyFactory: () => {

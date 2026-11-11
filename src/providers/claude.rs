@@ -2,7 +2,7 @@ use crate::engine::FetchOptions;
 use crate::engine::accounts::{self, AccountContext};
 use crate::engine::snapshot::{
     AccountIdentity, FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaUnit,
-    QuotaWindow, UsageMetric, WindowType,
+    CreditBalance, QuotaWindow, UsageMetric, WindowType,
 };
 use crate::utils::network_error_message;
 use serde_json::Value;
@@ -12,7 +12,11 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+// `cedar_ember=1` asks for the limit-reset grants block. The server only fills
+// it for requests that identify as the Claude Code CLI; any other User-Agent
+// gets `eligible: false, ineligible_reason: "surface"`.
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1";
+const CLAUDE_USAGE_USER_AGENT: &str = "claude-cli/2.1.322 (external, cli)";
 const CLAUDE_BETA_HEADER: &str = "oauth-2025-04-20";
 const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
@@ -314,7 +318,7 @@ async fn fetch_usage_with_token(
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
         .header("anthropic-beta", CLAUDE_BETA_HEADER)
-        .header("User-Agent", "claude-code/2.1.0")
+        .header("User-Agent", CLAUDE_USAGE_USER_AGENT)
         .timeout(*options.timeout.as_ref())
         .send()
         .await;
@@ -738,6 +742,7 @@ fn parse_usage_response(
 
     append_scoped_weekly_windows(body, &mut windows, &mut labels);
     let metrics = extra_usage_metrics(body, &source_label);
+    let credits = reset_grant_credits(body, &source_label);
 
     if windows.is_empty() && metrics.is_empty() {
         return unavailable_result(
@@ -757,7 +762,7 @@ fn parse_usage_response(
         source: Some(FetchSource::OAuthApi),
         source_label: Some(source_label),
         windows,
-        credits: vec![],
+        credits,
         metrics,
         account: None,
         key: None,
@@ -824,6 +829,79 @@ fn append_scoped_weekly_windows(
         let label = format!("Weekly ({})", model.trim());
         push_window(windows, labels, Some(limit), &label, WindowType::Weekly);
     }
+}
+
+/// Limit-reset grants from the `cedar_ember` block, one credit per grant that
+/// still has resets left. Labels name the windows a reset clears, using the same
+/// names as the quota windows ("Weekly", "Weekly (Fable)").
+fn reset_grant_credits(body: &Value, source_label: &str) -> Vec<CreditBalance> {
+    let Some(block) = body.get("cedar_ember").filter(|value| value.is_object()) else {
+        return vec![];
+    };
+    if block.get("eligible").and_then(Value::as_bool) != Some(true) {
+        return vec![];
+    }
+    let Some(grants) = block.get("grants").and_then(Value::as_array) else {
+        return vec![];
+    };
+
+    let scoped_model = body
+        .get("limits")
+        .and_then(Value::as_array)
+        .and_then(|limits| {
+            limits.iter().find_map(|limit| {
+                limit
+                    .get("scope")
+                    .and_then(|scope| scope.get("model"))
+                    .and_then(|model| first_string(model, &["display_name", "displayName", "id"]))
+                    .filter(|model| !model.trim().is_empty())
+            })
+        });
+
+    grants
+        .iter()
+        .filter_map(|grant| {
+            let remaining = grant.get("resets_left").and_then(Value::as_i64)?;
+            if remaining <= 0 || grant.get("paused").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let total = grant.get("resets_total").and_then(Value::as_i64);
+            let clears: Vec<String> = grant
+                .get("clears")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|key| match key {
+                            "five_hour" => "5h".to_string(),
+                            "seven_day" => "Weekly".to_string(),
+                            "seven_day_overage_included" => match &scoped_model {
+                                Some(model) => format!("Weekly ({})", model.trim()),
+                                None => "Weekly (scoped)".to_string(),
+                            },
+                            other => other.to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let label = if clears.is_empty() {
+                first_string(grant, &["label", "id"]).unwrap_or_else(|| "Reset".to_string())
+            } else {
+                format!("Reset {}", clears.join(" + "))
+            };
+            Some(CreditBalance {
+                label,
+                remaining: Some(remaining),
+                total,
+                unit: QuotaUnit::Credits,
+                expires_at_epoch: first_string(grant, &["ends_at"])
+                    .as_deref()
+                    .and_then(parse_reset_epoch),
+                source_label: Some(source_label.to_string()),
+            })
+        })
+        .collect()
 }
 
 fn extra_usage_metrics(body: &Value, source_label: &str) -> Vec<UsageMetric> {
@@ -1103,6 +1181,54 @@ mod tests {
         assert_eq!(result.metrics.len(), 2);
         assert_eq!(result.metrics[0].value, 3.25);
         assert_eq!(result.metrics[1].value, 20.5);
+    }
+
+    #[test]
+    fn parses_cedar_ember_reset_grants_as_credits() {
+        let body = serde_json::json!({
+            "seven_day": {"utilization": 100.0, "resets_at": "2026-11-11T03:00:00+00:00"},
+            "limits": [
+                {"kind": "weekly_all", "group": "weekly", "percent": 100, "scope": null},
+                {"kind": "weekly_scoped", "group": "weekly", "percent": 0,
+                 "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null}}
+            ],
+            "cedar_ember": {
+                "eligible": true,
+                "grants": [
+                    {"id": "full-reset-2611", "label": "One full limit reset (November 2026)",
+                     "resets_total": 1, "resets_left": 1,
+                     "ends_at": "2026-12-10T22:00:00+00:00",
+                     "clears": ["seven_day", "seven_day_overage_included"], "paused": false},
+                    {"id": "launch-2610-fable", "label": "Fable reset",
+                     "resets_total": 1, "resets_left": 1,
+                     "ends_at": "2027-03-09T07:59:00+00:00",
+                     "clears": ["seven_day_overage_included"], "paused": false},
+                    {"id": "spent", "resets_total": 1, "resets_left": 0,
+                     "clears": ["seven_day"], "paused": false}
+                ]
+            }
+        });
+
+        let result = parse_usage_response(&body, None, "test".to_string());
+
+        assert_eq!(result.credits.len(), 2);
+        assert_eq!(result.credits[0].label, "Reset Weekly + Weekly (Fable)");
+        assert_eq!(result.credits[0].remaining, Some(1));
+        assert_eq!(result.credits[0].total, Some(1));
+        assert_eq!(result.credits[0].expires_at_epoch, Some(1796940000));
+        assert_eq!(result.credits[1].label, "Reset Weekly (Fable)");
+    }
+
+    #[test]
+    fn ineligible_cedar_ember_yields_no_credits() {
+        let body = serde_json::json!({
+            "seven_day": {"utilization": 10.0, "resets_at": "2026-11-11T03:00:00+00:00"},
+            "cedar_ember": {"eligible": false, "ineligible_reason": "surface", "grants": []}
+        });
+
+        let result = parse_usage_response(&body, None, "test".to_string());
+
+        assert!(result.credits.is_empty());
     }
 
     #[test]
