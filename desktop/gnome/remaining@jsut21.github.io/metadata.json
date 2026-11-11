@@ -5,6 +5,9 @@
   "url": "https://github.com/jsut21/remaining",
   "shell-version": [
     "46",
+    "47",
+    "48",
+    "49",
     "50"
   ],
   "settings-schema": "org.gnome.shell.extensions.remaining"

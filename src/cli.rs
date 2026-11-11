@@ -11,7 +11,7 @@ use std::time::Duration;
 #[command(version)]
 #[command(about = "A small CLI and GNOME panel indicator for AI usage quotas.")]
 #[command(
-    after_help = "Exit codes:\n  0  at least one provider is available\n  1  no provider is available\n  2  usage error (unknown provider, invalid flags)\n  130  interrupted with Ctrl+C during --watch"
+    after_help = "Exit codes:\n  0  at least one provider is available\n  1  no provider is available\n  2  usage error (unknown provider, invalid flags)\n  130  interrupted with Ctrl+C\n  143  stopped with SIGTERM"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -157,42 +157,72 @@ pub async fn run() {
         cli.allow_custom_endpoints,
     );
 
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     if let Some(interval) = cli.watch {
-        let shutdown = tokio::signal::ctrl_c();
-        tokio::pin!(shutdown);
         let redraw = terminal_redraw_supported(use_color);
 
-        loop {
+        let code = loop {
             if !cli.json && redraw {
                 print!("\x1B[2J\x1B[H");
             }
             tokio::select! {
-                signal = &mut shutdown => {
-                    if let Err(error) = signal {
-                        eprintln!("Could not listen for Ctrl+C: {error}");
-                    }
-                    break;
-                }
+                code = &mut shutdown => break code,
                 _ = run_once(&providers, use_color, cli.json, cli.pretty, &options) => {}
             }
             tokio::select! {
-                signal = &mut shutdown => {
-                    if let Err(error) = signal {
-                        eprintln!("Could not listen for Ctrl+C: {error}");
-                    }
-                    break;
-                }
+                code = &mut shutdown => break code,
                 _ = tokio::time::sleep(Duration::from_secs(interval.get())) => {}
             }
-        }
-        // Interrupted with Ctrl+C.
-        std::process::exit(130);
+        };
+        exit_on_signal(code);
     } else {
-        let any_available = run_once(&providers, use_color, cli.json, cli.pretty, &options).await;
-        if !any_available {
-            std::process::exit(1);
+        tokio::select! {
+            code = &mut shutdown => exit_on_signal(code),
+            any_available = run_once(&providers, use_color, cli.json, cli.pretty, &options) => {
+                if !any_available {
+                    std::process::exit(1);
+                }
+            }
         }
     }
+}
+
+/// Resolves on Ctrl+C or SIGTERM (how the GNOME extension cancels a refresh)
+/// with the exit code for it.
+async fn shutdown_signal() -> i32 {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let terminate = async {
+        match signal(SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(error) => {
+                eprintln!("Could not listen for SIGTERM: {error}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            if let Err(error) = result {
+                eprintln!("Could not listen for Ctrl+C: {error}");
+                std::future::pending::<()>().await;
+            }
+            130
+        }
+        _ = terminate => 143,
+    }
+}
+
+/// Exits on a shutdown signal. Probes in their own process group (agy) do not
+/// get the terminal's Ctrl+C or the extension's SIGTERM, so they are killed
+/// here instead of outliving remaining.
+fn exit_on_signal(code: i32) -> ! {
+    crate::providers::antigravity::kill_running_probes();
+    std::process::exit(code);
 }
 
 /// Fetches and prints the results once. Returns whether any provider is available.

@@ -1,0 +1,4 @@
+/* GNOME Shell loads stylesheet-dark.css or stylesheet-light.css by the shell
+   color scheme and swaps them when it changes; stylesheet.css holds the
+   layout and the dark palette. */
+@import url("stylesheet.css");

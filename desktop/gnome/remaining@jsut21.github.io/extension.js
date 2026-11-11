@@ -14,8 +14,12 @@ const REFRESH_SECONDS = 300;
 const INITIAL_REFRESH_DELAY_SECONDS = 5;
 const PROVIDERS_PER_ROW = 3;
 const MAX_PANEL_ITEMS = 6;
+// Panel width an 'all' item takes besides its name: dot, percentage, spacing.
+const PANEL_ITEM_CHROME = 62;
 const CRITICAL_PERCENT = 15;
 const RESET_JUMP_PERCENT = 30;
+// How long a cancelled `remaining` gets to stop its probes after SIGTERM.
+const TERMINATE_GRACE_SECONDS = 3;
 const PROVIDER_OPTIONS = [
     {id: 'codex', name: 'Codex', detail: 'ChatGPT OAuth'},
     {id: 'claude', name: 'Claude', detail: 'Claude Code OAuth'},
@@ -30,12 +34,82 @@ const PROVIDER_ORDER = PROVIDER_OPTIONS.map(provider => provider.id);
 const DEFAULT_PROVIDER_IDS = ['codex', 'zai', 'ollama', 'opencode-go', 'antigravity'];
 // Providers whose extra accounts `remaining account add` can sign in.
 const ACCOUNT_PROVIDERS = [{id: 'claude', name: 'Claude'}];
+// St.BoxLayout has `orientation` since GNOME 48, which deprecates `vertical`.
+const VERTICAL = 'orientation' in St.BoxLayout.prototype
+    ? {orientation: Clutter.Orientation.VERTICAL}
+    : {vertical: true};
 const TERMINALS = [
     ['ptyxis', '--'],
     ['gnome-terminal', '--'],
-    ['kgx', '-e'],
+    ['kgx', '--'],
     ['x-terminal-emulator', '-e'],
 ];
+
+// Stops a `remaining` run. SIGTERM lets it kill the probes it runs in their
+// own process group (agy), which a SIGKILL would orphan; SIGKILL follows only
+// if it has not exited after TERMINATE_GRACE_SECONDS.
+function terminateProcess(proc) {
+    try {
+        proc.send_signal(15);
+    } catch {
+        return;
+    }
+    let killId = GLib.timeout_add_seconds(
+        GLib.PRIORITY_DEFAULT, TERMINATE_GRACE_SECONDS, () => {
+            killId = 0;
+            try {
+                proc.force_exit();
+            } catch {
+                // The process may have exited meanwhile.
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    proc.wait_async(null, () => {
+        if (killId) {
+            GLib.Source.remove(killId);
+            killId = 0;
+        }
+    });
+}
+
+// Providers from `remaining --json`, or null when stdout is not that array.
+// remaining exits 1 when no provider is available but still prints each
+// provider's error.
+function parseProviders(stdout) {
+    let parsed;
+    try {
+        parsed = JSON.parse(stdout);
+    } catch {
+        return null;
+    }
+    if (!Array.isArray(parsed))
+        return null;
+    return parsed.filter(entry =>
+        entry && typeof entry === 'object' &&
+        typeof entry.provider === 'string');
+}
+
+// First lines of an update error; stderr can run long.
+function shortError(message) {
+    const lines = String(message).trim().split('\n').slice(0, 3).join('\n');
+    return lines.length > 300 ? lines.slice(0, 299) + '…' : lines;
+}
+
+function plural(count, word) {
+    return `${count} ${word}${count === 1 ? '' : 's'}`;
+}
+
+// How many items the 'all' panel mode shows and how wide their names may get.
+// The right box may grow up to the clock, which a left dock pushes right by
+// half its width, so past roughly half the monitor less the clock, the dock
+// and the system indicators the items run into the clock.
+function panelItemLayout() {
+    const width = Main.layoutManager.primaryMonitor?.width ?? 1920;
+    const budget = Math.max(0, width / 2 - 240);
+    const count = clamp(Math.floor(budget / 110), 2, MAX_PANEL_ITEMS);
+    const nameWidth = clamp(Math.floor((budget - 30) / count) - PANEL_ITEM_CHROME, 40, 150);
+    return {count, nameWidth};
+}
 
 function findRemainingBinary() {
     const fromPath = GLib.find_program_in_path('remaining');
@@ -124,8 +198,10 @@ function unitLabel(unit) {
 function formatQuantity(value, unit) {
     if (value === null || value === undefined)
         return 'N/A';
-    if (unit === 'usd')
-        return `$${Number(value).toFixed(2)}`;
+    if (unit === 'usd') {
+        const amount = Number(value);
+        return `${amount < 0 ? '-' : ''}$${Math.abs(amount).toFixed(2)}`;
+    }
     if (unit === 'percent')
         return percentText(value);
     const suffix = unitLabel(unit);
@@ -306,8 +382,18 @@ function metricValueText(metric) {
     return formatQuantity(metric?.value, metric?.unit ?? 'units');
 }
 
+// The window of a type that runs out first. Windows scoped to a model group
+// (`Weekly (Fable)`) count only when the type has no other window, so a
+// provider with separate pools of one type (Antigravity Gemini and Claude/GPT)
+// shows the tighter pool.
 function windowByType(provider, type) {
-    return provider?.windows?.find(w => w.type === type) ?? null;
+    const windows = (provider?.windows ?? []).filter(w => w.type === type);
+    const ungrouped = windows.filter(w => !windowLabelParts(w).group);
+    const candidates = ungrouped.length > 0 ? ungrouped : windows;
+    const left = window => remainingPercent(window) ?? Infinity;
+    return candidates.reduce(
+        (picked, window) => picked === null || left(window) < left(picked) ? window : picked,
+        null);
 }
 
 function providerDisplayName(provider) {
@@ -624,7 +710,7 @@ class RemainingIndicator extends PanelMenu.Button {
             can_focus: false,
         });
         this._root = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-menu-root',
         });
         this._rootItem.add_child(this._root);
@@ -691,6 +777,12 @@ class RemainingIndicator extends PanelMenu.Button {
             this._menuSignalId = 0;
         }
         this._cancelRefresh();
+        // The 'all' panel mode takes these out of the panel box, where
+        // super.destroy() would not reach them.
+        for (const actor of [this._meter, this._label]) {
+            if (!actor.get_parent())
+                actor.destroy();
+        }
         super.destroy();
         this._root = null;
         this._rootItem = null;
@@ -766,11 +858,7 @@ class RemainingIndicator extends PanelMenu.Button {
                     return GLib.SOURCE_REMOVE;
 
                 cancellable.cancel();
-                try {
-                    proc.force_exit();
-                } catch {
-                    // The process may have exited while the watchdog fired.
-                }
+                terminateProcess(proc);
                 this._proc = null;
                 this._cancellable = null;
                 this._finishRefreshError('Update timed out');
@@ -868,16 +956,12 @@ class RemainingIndicator extends PanelMenu.Button {
                 const [, stdout, stderr] = subprocess.communicate_utf8_finish(res);
                 if (this._disposed || cancellable.is_cancelled())
                     return;
-                if (!subprocess.get_successful())
-                    throw new Error(stderr || 'remaining failed');
-
-                const parsed = JSON.parse(stdout);
-                if (!Array.isArray(parsed))
-                    throw new Error('remaining returned invalid JSON');
-
-                const providers = parsed.filter(entry =>
-                    entry && typeof entry === 'object' &&
-                    typeof entry.provider === 'string');
+                const providers = parseProviders(stdout);
+                if (!providers) {
+                    throw new Error(subprocess.get_successful()
+                        ? 'remaining returned invalid JSON'
+                        : stderr?.trim() || 'remaining failed');
+                }
                 this._data = orderedProviders(providers);
                 this._maybeNotify();
                 this._ensureProviderSelection();
@@ -920,11 +1004,8 @@ class RemainingIndicator extends PanelMenu.Button {
 
         this._refreshing = false;
         cancellable?.cancel();
-        try {
-            proc?.force_exit();
-        } catch {
-            // The process may already have exited.
-        }
+        if (proc)
+            terminateProcess(proc);
     }
 
     _ensureProviderSelection() {
@@ -1102,7 +1183,7 @@ class RemainingIndicator extends PanelMenu.Button {
         }
     }
 
-    _panelItem(provider) {
+    _panelItem(provider, nameWidth) {
         const percent = remainingPercent(providerHealthWindow(provider));
         const item = new St.BoxLayout({
             style_class: 'remaining-panel-item',
@@ -1111,9 +1192,21 @@ class RemainingIndicator extends PanelMenu.Button {
         item.add_child(new St.Widget({
             style_class: 'remaining-panel-item-dot remaining-fill-' +
                 toneForRemaining(percent),
+            y_align: Clutter.ActorAlign.CENTER,
         }));
+        // A long account name is cut short, never the percentage. Accounts
+        // lead with the account, which tells a provider's items apart.
+        const tag = accountTag(provider);
+        const name = new St.Label({
+            text: tag ? `${providerBaseName(provider).charAt(0)}·${tag}` : panelName(provider),
+            style_class: 'remaining-panel-item-label',
+            style: `max-width: ${nameWidth}px;`,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        name.clutter_text.set_ellipsize(Pango.EllipsizeMode.END);
+        item.add_child(name);
         item.add_child(new St.Label({
-            text: `${panelName(provider)} ${percentText(percent)}`,
+            text: percentText(percent),
             style_class: 'remaining-panel-item-label',
             y_align: Clutter.ActorAlign.CENTER,
         }));
@@ -1145,9 +1238,10 @@ class RemainingIndicator extends PanelMenu.Button {
 
         if (this._panelMode === 'all') {
             const providers = this._displayProviders();
-            const shown = providers.slice(0, MAX_PANEL_ITEMS);
+            const {count, nameWidth} = panelItemLayout();
+            const shown = providers.slice(0, count);
             for (const provider of shown)
-                this._panelBox.add_child(this._panelItem(provider));
+                this._panelBox.add_child(this._panelItem(provider, nameWidth));
             if (providers.length > shown.length) {
                 this._panelBox.add_child(new St.Label({
                     text: `+${providers.length - shown.length}`,
@@ -1195,7 +1289,7 @@ class RemainingIndicator extends PanelMenu.Button {
         if (!fetchedAt)
             return 'Waiting for usage data';
         const time = String(fetchedAt).split('T')[1]?.slice(0, 8) ?? '';
-        return 'Updated ' + time + ' · ' + this._data.length + ' providers';
+        return 'Updated ' + time + ' · ' + plural(this._data.length, 'provider');
     }
 
     _requestMenuRender() {
@@ -1254,7 +1348,7 @@ class RemainingIndicator extends PanelMenu.Button {
 
         if (this._data.length === 0) {
             const message = new St.BoxLayout({
-                vertical: true,
+                ...VERTICAL,
                 style_class: 'remaining-message-card',
             });
             const title = this._lastError ? 'Usage data unavailable' : 'No provider data';
@@ -1268,16 +1362,24 @@ class RemainingIndicator extends PanelMenu.Button {
             return;
         }
 
+        if (this._lastError) {
+            this._root.add_child(textLabel(
+                shortError(this._lastError),
+                'remaining-error remaining-update-error',
+                {wrap: true, x_expand: true, y_align: Clutter.ActorAlign.START}
+            ));
+        }
+
         this._ensureProviderSelection();
         const scroll = new St.ScrollView({
             style_class: 'remaining-menu-scroll',
-            overlay_scrollbars: true,
+            overlay_scrollbars: false,
             x_expand: true,
         });
         scroll.set_policy(St.PolicyType.NEVER, St.PolicyType.AUTOMATIC);
 
         const content = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-menu-content',
             x_expand: true,
         });
@@ -1301,7 +1403,7 @@ class RemainingIndicator extends PanelMenu.Button {
             x_expand: true,
         });
         const text = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-header-text',
             x_expand: true,
         });
@@ -1361,20 +1463,20 @@ class RemainingIndicator extends PanelMenu.Button {
     _settingsView() {
         const scroll = new St.ScrollView({
             style_class: 'remaining-menu-scroll remaining-settings-scroll',
-            overlay_scrollbars: true,
+            overlay_scrollbars: false,
             x_expand: true,
         });
         scroll.set_policy(St.PolicyType.NEVER, St.PolicyType.AUTOMATIC);
 
         const content = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-settings-content',
             x_expand: true,
         });
         content.add_child(textLabel('Providers', 'remaining-settings-section-title'));
 
         const providers = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-settings-list',
             x_expand: true,
         });
@@ -1394,7 +1496,7 @@ class RemainingIndicator extends PanelMenu.Button {
         content.add_child(textLabel('Accounts', 'remaining-settings-section-title'));
 
         const accounts = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-settings-list',
             x_expand: true,
         });
@@ -1418,7 +1520,7 @@ class RemainingIndicator extends PanelMenu.Button {
         content.add_child(textLabel('Panel', 'remaining-settings-section-title'));
 
         const panel = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-settings-list',
             x_expand: true,
         });
@@ -1470,7 +1572,7 @@ class RemainingIndicator extends PanelMenu.Button {
         content.add_child(textLabel('Data access', 'remaining-settings-section-title'));
 
         const access = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-settings-list',
             x_expand: true,
         });
@@ -1531,7 +1633,7 @@ class RemainingIndicator extends PanelMenu.Button {
             x_expand: true,
         });
         const copy = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-settings-row-copy',
             x_expand: true,
         });
@@ -1569,7 +1671,7 @@ class RemainingIndicator extends PanelMenu.Button {
             x_expand: true,
         });
         const copy = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-settings-row-copy',
             x_expand: true,
         });
@@ -1602,7 +1704,7 @@ class RemainingIndicator extends PanelMenu.Button {
             x_expand: true,
         });
         const copy = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-settings-row-copy',
             x_expand: true,
         });
@@ -1623,7 +1725,7 @@ class RemainingIndicator extends PanelMenu.Button {
 
     _providerSelector() {
         const section = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-provider-selector',
             x_expand: true,
         });
@@ -1654,7 +1756,7 @@ class RemainingIndicator extends PanelMenu.Button {
 
         const providers = this._displayProviders();
         const rows = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-provider-summary-grid',
             x_expand: true,
         });
@@ -1680,7 +1782,7 @@ class RemainingIndicator extends PanelMenu.Button {
             classes.push('remaining-provider-summary-card-selected');
 
         const card = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: classes.join(' '),
             x_expand: true,
         });
@@ -1705,7 +1807,7 @@ class RemainingIndicator extends PanelMenu.Button {
         ));
         if (provider.account) {
             identity.add_child(textLabel(
-                provider.account,
+                accountTag(provider),
                 'remaining-account-chip'
             ));
         }
@@ -1744,7 +1846,7 @@ class RemainingIndicator extends PanelMenu.Button {
             x_expand: true,
         });
         const metrics = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-provider-summary-metrics',
             x_expand: true,
         });
@@ -1777,7 +1879,7 @@ class RemainingIndicator extends PanelMenu.Button {
 
     _providerSummaryMetric(window) {
         const metric = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-provider-summary-metric',
             x_expand: true,
         });
@@ -1818,7 +1920,7 @@ class RemainingIndicator extends PanelMenu.Button {
 
     _providerDetail(provider) {
         const detail = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-provider-detail',
             x_expand: true,
         });
@@ -1848,7 +1950,7 @@ class RemainingIndicator extends PanelMenu.Button {
 
         if (more.length > 0) {
             const sections = new St.BoxLayout({
-                vertical: true,
+                ...VERTICAL,
                 style_class: 'remaining-more-sections',
                 x_expand: true,
             });
@@ -1884,7 +1986,7 @@ class RemainingIndicator extends PanelMenu.Button {
         identity.add_child(mark);
 
         const copy = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-provider-detail-copy',
             x_expand: true,
         });
@@ -1918,7 +2020,7 @@ class RemainingIndicator extends PanelMenu.Button {
 
     _windowRows(windows, compact = false) {
         const grid = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: compact
                 ? 'remaining-window-grid remaining-window-grid-compact'
                 : 'remaining-window-grid',
@@ -1950,7 +2052,7 @@ class RemainingIndicator extends PanelMenu.Button {
         const remaining = remainingPercent(window);
         const tone = windowTone(window);
         const tile = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: compact
                 ? 'remaining-window-tile remaining-window-tile-compact'
                 : 'remaining-window-tile',
@@ -2033,7 +2135,7 @@ class RemainingIndicator extends PanelMenu.Button {
             iconName: 'document-properties-symbolic',
             bodyFactory: () => {
                 const list = new St.BoxLayout({
-                    vertical: true,
+                    ...VERTICAL,
                     style_class: 'remaining-detail-list',
                     x_expand: true,
                 });
@@ -2057,7 +2159,7 @@ class RemainingIndicator extends PanelMenu.Button {
             .map(metric => Number(metric.value))
             .filter(Number.isFinite);
         const total = values.reduce((sum, value) => sum + value, 0);
-        const summary = metrics.length + ' metrics' +
+        const summary = plural(metrics.length, 'metric') +
             (values.length > 0
                 ? ' · ' + formatQuantity(total, metrics[0]?.unit ?? 'units')
                 : '');
@@ -2069,7 +2171,7 @@ class RemainingIndicator extends PanelMenu.Button {
             iconName: 'view-list-symbolic',
             bodyFactory: () => {
                 const list = new St.BoxLayout({
-                    vertical: true,
+                    ...VERTICAL,
                     style_class: 'remaining-detail-list',
                     x_expand: true,
                 });
@@ -2090,7 +2192,7 @@ class RemainingIndicator extends PanelMenu.Button {
     _collapsiblePanel({key, title, summary, iconName, bodyFactory}) {
         const expanded = this._expandedSections.has(key);
         const panel = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: expanded
                 ? 'remaining-collapsible-panel remaining-collapsible-panel-expanded'
                 : 'remaining-collapsible-panel',
@@ -2116,7 +2218,7 @@ class RemainingIndicator extends PanelMenu.Button {
         content.add_child(iconBox);
 
         const copy = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-collapsible-copy',
             x_expand: true,
         });
@@ -2153,7 +2255,7 @@ class RemainingIndicator extends PanelMenu.Button {
             x_expand: true,
         });
         const text = new St.BoxLayout({
-            vertical: true,
+            ...VERTICAL,
             style_class: 'remaining-detail-text',
             x_expand: true,
         });

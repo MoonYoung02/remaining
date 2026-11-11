@@ -1,0 +1,212 @@
+/* Light shell color scheme: stylesheet.css with its dark palette swapped for
+   colors that sit on the light popup, like the Quick Settings toggles. The
+   top bar stays dark, so the .remaining-panel-* items keep their colors. */
+@import url("stylesheet.css");
+
+.remaining-header-title,
+.remaining-message-title,
+.remaining-provider-summary-name,
+.remaining-provider-detail-title,
+.remaining-window-label,
+.remaining-collapsible-title,
+.remaining-detail-label,
+.remaining-settings-row-title {
+  color: #303030;
+}
+
+.remaining-header-subtitle,
+.remaining-provider-summary-metric-label,
+.remaining-chevron-icon {
+  color: #666666;
+}
+
+.remaining-selector-title,
+.remaining-settings-section-title,
+.remaining-window-detail {
+  color: #555555;
+}
+
+.remaining-provider-summary-empty,
+.remaining-source-label,
+.remaining-window-reset,
+.remaining-more-title,
+.remaining-collapsible-summary,
+.remaining-detail-meta,
+.remaining-empty,
+.remaining-provider-summary-reset,
+.remaining-detail-stale,
+.remaining-settings-row-subtitle {
+  color: #737373;
+}
+
+.remaining-detail-value {
+  color: #3d3d3d;
+}
+
+.remaining-header-subtitle-error,
+.remaining-error {
+  color: #c0392b;
+}
+
+/* Surfaces */
+
+.remaining-message-card,
+.remaining-provider-summary-card,
+.remaining-window-tile,
+.remaining-collapsible-panel,
+.remaining-collapsible-panel-expanded,
+.remaining-settings-row,
+.remaining-settings-option-row {
+  background-color: #ebebeb;
+}
+
+.remaining-window-tile-compact,
+.remaining-detail-row,
+.remaining-account-chip,
+.remaining-provider-plan,
+.remaining-status-pill {
+  background-color: rgba(0, 0, 0, 0.06);
+}
+
+.remaining-provider-plan,
+.remaining-status-pill,
+.remaining-account-chip {
+  color: #555555;
+}
+
+.remaining-provider-detail-mark {
+  background-color: #ebebeb;
+}
+
+.remaining-section-icon-box {
+  background-color: #dcdcdc;
+  color: #4a4a4a;
+}
+
+.remaining-divider {
+  background-color: rgba(0, 0, 0, 0.1);
+}
+
+.remaining-progress-track {
+  background-color: rgba(0, 0, 0, 0.12);
+}
+
+/* Selection and focus */
+
+.remaining-provider-summary-card-selected {
+  background-color: #f8e4dc;
+}
+
+.remaining-icon-button:focus,
+.remaining-provider-select-button:focus,
+.remaining-provider-metrics-button:focus,
+.remaining-collapsible-button:focus,
+.remaining-settings-row:focus {
+  background-color: #f8e4dc;
+  box-shadow: inset 0 0 0 2px #e95420;
+}
+
+.remaining-segment:focus {
+  box-shadow: inset 0 0 0 2px #e95420;
+}
+
+/* Buttons */
+
+.remaining-icon-button {
+  background-color: #e4e4e4;
+  color: #303030;
+}
+
+.remaining-icon-button:hover,
+.remaining-collapsible-button:hover,
+.remaining-settings-row:hover {
+  background-color: #d9d9d9;
+}
+
+.remaining-icon-button-loading {
+  background-color: rgba(233, 84, 32, 0.14);
+  border-color: #e95420;
+  color: #c34113;
+}
+
+.remaining-provider-select-button:hover,
+.remaining-provider-metrics-button:hover {
+  background-color: rgba(0, 0, 0, 0.06);
+}
+
+.remaining-pin-button {
+  color: #737373;
+}
+
+.remaining-pin-button:hover,
+.remaining-pin-button:focus {
+  background-color: rgba(0, 0, 0, 0.08);
+  color: #3d3d3d;
+}
+
+.remaining-pin-button-active {
+  color: #ffffff;
+}
+
+/* Restated so the light :hover/:focus rules above don't override them. */
+.remaining-pin-button-active:hover,
+.remaining-pin-button-active:focus {
+  background-color: #e64c17;
+  color: #ffffff;
+}
+
+.remaining-segments {
+  background-color: rgba(0, 0, 0, 0.07);
+}
+
+.remaining-segment {
+  color: #666666;
+}
+
+.remaining-segment:hover {
+  color: #303030;
+  background-color: rgba(0, 0, 0, 0.06);
+}
+
+.remaining-segment-active {
+  color: #ffffff;
+}
+
+.remaining-segment-active:hover {
+  background-color: #e64c17;
+  color: #ffffff;
+}
+
+/* Status colors, darkened to stay readable on light surfaces */
+
+.remaining-fill-good {
+  background-color: #4b8a5e;
+}
+
+.remaining-fill-warning {
+  background-color: #c27a2c;
+}
+
+.remaining-fill-critical {
+  background-color: #c44848;
+}
+
+.remaining-fill-unknown {
+  background-color: #a0a0a0;
+}
+
+.remaining-text-good {
+  color: #2f7445;
+}
+
+.remaining-text-warning {
+  color: #9a5b14;
+}
+
+.remaining-text-critical {
+  color: #b63333;
+}
+
+.remaining-text-unknown {
+  color: #707070;
+}

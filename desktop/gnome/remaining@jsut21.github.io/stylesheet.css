@@ -564,6 +564,10 @@
   padding-top: 4px;
 }
 
+.remaining-update-error {
+  padding: 0 4px;
+}
+
 .remaining-header-actions {
   spacing: 8px;
 }
@@ -667,7 +671,7 @@
   color: #b8b8b8;
   border-radius: 999px;
   padding: 1px 6px;
-  background-color: #313131;
+  background-color: rgba(255, 255, 255, 0.08);
   margin-top: 2px;
 }
 

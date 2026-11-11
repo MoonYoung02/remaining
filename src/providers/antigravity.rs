@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const ANTIGRAVITY_RPC_PATH: &str =
@@ -171,11 +172,62 @@ async fn try_fetch_via_cli(timeout: Duration) -> Option<ProviderResult> {
 /// bound whenever agy cannot log in.
 const AGY_NESTED_ENV: &str = "AGY_STATUSLINE_NESTED";
 
+/// Process groups of the agy probes that are still running. A probe kills its
+/// group when it ends, but remaining itself can be stopped first (the GNOME
+/// extension cancels a refresh, Ctrl+C); `kill_running_probes` covers that.
+static RUNNING_PROBES: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+/// Kills the process group of every agy probe still running. Called before
+/// remaining exits on a signal, which skips the probes' own cleanup.
+pub fn kill_running_probes() {
+    let groups = match RUNNING_PROBES.lock() {
+        Ok(groups) => groups.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    for pgid in groups {
+        kill_group(pgid);
+    }
+}
+
+fn kill_group(pgid: libc::pid_t) {
+    // SAFETY: kill(2) with a negative pid only signals that process group.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+/// A running probe's process group: registered while it lives, killed and
+/// unregistered when dropped, also on early returns and panics.
+struct ProbeGroup(libc::pid_t);
+
+impl ProbeGroup {
+    fn register(pgid: libc::pid_t) -> Self {
+        if let Ok(mut groups) = RUNNING_PROBES.lock() {
+            groups.push(pgid);
+        }
+        ProbeGroup(pgid)
+    }
+}
+
+impl Drop for ProbeGroup {
+    fn drop(&mut self) {
+        // agy leaves helpers in its group that would otherwise keep running
+        // (and keep the stdout pipe open).
+        kill_group(self.0);
+        if let Ok(mut groups) = RUNNING_PROBES.lock() {
+            groups.retain(|&pgid| pgid != self.0);
+        }
+    }
+}
+
 /// Runs `agy --print /usage` as a background probe and returns its stdout on
 /// success. A logged-out agy opens a login page and waits for it, so the probe
 /// gets a PATH whose `xdg-open` does nothing, and its whole process group is
-/// killed once the probe is done or `timeout` passes.
+/// killed once the probe is done or `timeout` passes. agy also gets SIGKILL if
+/// remaining dies without cleaning up (SIGKILL from a watchdog): offline it
+/// would otherwise wait for its login page forever.
 fn run_agy_usage(agy_bin: &Path, timeout: Duration) -> Option<Vec<u8>> {
+    let parent = std::process::id() as libc::pid_t;
     let mut command = Command::new(agy_bin);
     command
         .args(["--output-format", "json", "--print", "/usage"])
@@ -184,12 +236,32 @@ fn run_agy_usage(agy_bin: &Path, timeout: Duration) -> Option<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
+    // SAFETY: the closure runs between fork and exec and only makes
+    // async-signal-safe calls. The death signal follows the spawning thread,
+    // which stays in this function until agy is reaped.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // remaining died before prctl took effect.
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
     if let Some(path) = path_without_browser() {
         command.env("PATH", path);
     }
 
     let mut child = command.spawn().ok()?;
-    let mut pipe = child.stdout.take()?;
+    let group = ProbeGroup::register(child.id() as libc::pid_t);
+    let Some(mut pipe) = child.stdout.take() else {
+        drop(group);
+        let _ = child.wait();
+        return None;
+    };
     let reader = std::thread::spawn(move || {
         let mut stdout = Vec::new();
         let _ = pipe.read_to_end(&mut stdout);
@@ -205,13 +277,7 @@ fn run_agy_usage(agy_bin: &Path, timeout: Duration) -> Option<Vec<u8>> {
         }
     };
 
-    // agy leaves helpers in its group that would otherwise keep running (and
-    // keep the stdout pipe open).
-    let pgid = child.id() as libc::pid_t;
-    // SAFETY: kill(2) with a negative pid only signals that process group.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
+    drop(group);
     let _ = child.wait();
     let stdout = reader.join().ok()?;
 
@@ -785,5 +851,27 @@ pub(crate) mod tests {
         assert_eq!(result.status, ProviderStatus::Available);
         assert_eq!(result.plan, Some("Google AI Pro".to_string()));
         assert_eq!(result.windows.len(), 3);
+    }
+
+    #[test]
+    fn kill_running_probes_kills_registered_groups() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .process_group(0)
+            .spawn()
+            .expect("spawn sh");
+        let group = ProbeGroup::register(child.id() as libc::pid_t);
+
+        kill_running_probes();
+        let status = child.wait().expect("wait sh");
+        assert!(!status.success());
+
+        drop(group);
+        assert!(
+            !RUNNING_PROBES
+                .lock()
+                .unwrap()
+                .contains(&(child.id() as libc::pid_t))
+        );
     }
 }
