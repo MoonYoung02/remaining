@@ -367,19 +367,6 @@ function windowAmountText(window) {
     return null;
 }
 
-// Leave room between the content and the scrollbar only while the scrollbar
-// shows, so the menu stays symmetric when everything fits.
-function trackScrollbarGap(scroll, content) {
-    const update = () => {
-        if (scroll.vscrollbar_visible)
-            content.add_style_class_name('remaining-scroll-gap');
-        else
-            content.remove_style_class_name('remaining-scroll-gap');
-    };
-    scroll.connect('notify::vscrollbar-visible', update);
-    update();
-}
-
 function creditValueText(credit) {
     const unit = credit?.unit ?? 'units';
     if (unit === 'credits' && credit?.remaining === 1 && credit?.total === 1)
@@ -1342,6 +1329,13 @@ class RemainingIndicator extends PanelMenu.Button {
                 {wrap: true, x_expand: true, y_align: Clutter.ActorAlign.START}
             ));
         }
+        // The root has no right padding: scroll views run to the edge so an
+        // overlay scrollbar sits in the gutter instead of narrowing or
+        // covering the content. Every other row carries that gutter itself.
+        for (const child of this._root.get_children()) {
+            if (!(child instanceof St.ScrollView))
+                child.add_style_class_name('remaining-menu-row');
+        }
     }
 
     _buildMenu() {
@@ -1386,7 +1380,7 @@ class RemainingIndicator extends PanelMenu.Button {
         this._ensureProviderSelection();
         const scroll = new St.ScrollView({
             style_class: 'remaining-menu-scroll',
-            overlay_scrollbars: false,
+            overlay_scrollbars: true,
             x_expand: true,
         });
         scroll.set_policy(St.PolicyType.NEVER, St.PolicyType.AUTOMATIC);
@@ -1407,7 +1401,6 @@ class RemainingIndicator extends PanelMenu.Button {
             content.add_child(this._providerDetail(selected));
 
         scroll.set_child(content);
-        trackScrollbarGap(scroll, content);
         this._root.add_child(scroll);
     }
 
@@ -1477,7 +1470,7 @@ class RemainingIndicator extends PanelMenu.Button {
     _settingsView() {
         const scroll = new St.ScrollView({
             style_class: 'remaining-menu-scroll remaining-settings-scroll',
-            overlay_scrollbars: false,
+            overlay_scrollbars: true,
             x_expand: true,
         });
         scroll.set_policy(St.PolicyType.NEVER, St.PolicyType.AUTOMATIC);
@@ -1605,7 +1598,6 @@ class RemainingIndicator extends PanelMenu.Button {
         content.add_child(access);
 
         scroll.set_child(content);
-        trackScrollbarGap(scroll, content);
         return scroll;
     }
 

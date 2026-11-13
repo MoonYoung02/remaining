@@ -15,8 +15,8 @@
 
 .remaining-menu-root {
   spacing: 14px;
-  padding: 10px 12px 14px;
-  width: 600px;
+  padding: 10px 0 14px 12px;
+  width: 612px;
   font-family: "Ubuntu Sans";
 }
 
@@ -25,14 +25,16 @@
   -st-vfade-offset: 24px;
 }
 
-.remaining-menu-content.remaining-scroll-gap,
-.remaining-settings-content.remaining-scroll-gap {
-  padding-right: 12px;
+/* Rows outside the scroll views keep the root's 12px right gutter. */
+.remaining-menu-row {
+  margin-right: 12px;
 }
 
+/* 14px = the 12px gutter the overlay scrollbar sits in + 2px inset. The
+   padding is constant, so the content keeps its width when the bar shows. */
 .remaining-menu-content {
   spacing: 16px;
-  padding-right: 2px;
+  padding-right: 14px;
 }
 
 .remaining-header-row {
@@ -584,7 +586,7 @@
 
 .remaining-settings-content {
   spacing: 12px;
-  padding: 2px 2px 4px;
+  padding: 2px 14px 4px 2px;
 }
 
 .remaining-settings-section-title {
