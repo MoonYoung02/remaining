@@ -2,12 +2,11 @@
 name = "remaining"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.86"
+rust-version = "1.89"
 authors = ["jsut21"]
 description = "A small CLI and GNOME panel indicator for AI usage quotas."
 license = "MIT"
 repository = "https://github.com/jsut21/remaining"
-homepage = "https://github.com/jsut21/remaining"
 readme = "README.md"
 keywords = ["ai", "usage", "quota", "gnome", "cli"]
 categories = ["command-line-utilities"]
@@ -30,7 +29,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "tim
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 console = "0.15"
 regex-lite = "0.1"
 

@@ -83,18 +83,17 @@ async fn fetch_default(options: &FetchOptions, account: &AccountContext) -> Prov
 
         let resp_res = req.send().await;
 
-        if let Ok(resp) = resp_res {
-            if resp.status().is_success() {
-                if let Ok(body) = resp.json::<Value>().await {
-                    let parsed = parse_quota_summary(
-                        &body,
-                        Some("Antigravity".to_string()),
-                        "Language Server".to_string(),
-                    );
-                    if parsed.status == ProviderStatus::Available {
-                        return parsed;
-                    }
-                }
+        if let Ok(resp) = resp_res
+            && resp.status().is_success()
+            && let Ok(body) = resp.json::<Value>().await
+        {
+            let parsed = parse_quota_summary(
+                &body,
+                Some("Antigravity".to_string()),
+                "Language Server".to_string(),
+            );
+            if parsed.status == ProviderStatus::Available {
+                return parsed;
             }
         }
     }
@@ -470,28 +469,27 @@ fn discover_language_server_urls(account: &AccountContext) -> Vec<String> {
 
     if let Some(ref re) = re {
         // Check ~/.gemini/antigravity-cli/log/cli-*.log
-        if let Some(log_dir) = find_home_file(".gemini/antigravity-cli/log") {
-            if let Ok(entries) = std::fs::read_dir(log_dir) {
-                let mut files: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("cli-") && n.ends_with(".log"))
-                    })
-                    .collect();
-                files.sort_by(|a, b| b.cmp(a)); // newest first
+        if let Some(log_dir) = find_home_file(".gemini/antigravity-cli/log")
+            && let Ok(entries) = std::fs::read_dir(log_dir)
+        {
+            let mut files: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("cli-") && n.ends_with(".log"))
+                })
+                .collect();
+            files.sort_by(|a, b| b.cmp(a)); // newest first
 
-                for log_file in files.into_iter().take(3) {
-                    if let Ok(content) = std::fs::read_to_string(&log_file) {
-                        for cap in re.captures_iter(&content) {
-                            if let Some(port_match) = cap.get(1) {
-                                if let Ok(port) = port_match.as_str().parse::<u16>() {
-                                    if seen_ports.insert(port) {
-                                        urls.push(format!("http://127.0.0.1:{}", port));
-                                    }
-                                }
-                            }
+            for log_file in files.into_iter().take(3) {
+                if let Ok(content) = std::fs::read_to_string(&log_file) {
+                    for cap in re.captures_iter(&content) {
+                        if let Some(port_match) = cap.get(1)
+                            && let Ok(port) = port_match.as_str().parse::<u16>()
+                            && seen_ports.insert(port)
+                        {
+                            urls.push(format!("http://127.0.0.1:{}", port));
                         }
                     }
                 }
@@ -500,27 +498,26 @@ fn discover_language_server_urls(account: &AccountContext) -> Vec<String> {
 
         // Check ~/.config/Antigravity/logs (Linux), %APPDATA%/Antigravity/logs (Windows),
         // or ~/Library/Application Support/Antigravity/logs (macOS)
-        if let Some(ide_logs) = crate::platform::paths::app_config_file("Antigravity/logs") {
-            if let Ok(entries) = std::fs::read_dir(ide_logs) {
-                let mut session_dirs: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.is_dir())
-                    .collect();
-                session_dirs.sort_by(|a, b| b.cmp(a));
+        if let Some(ide_logs) = crate::platform::paths::app_config_file("Antigravity/logs")
+            && let Ok(entries) = std::fs::read_dir(ide_logs)
+        {
+            let mut session_dirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            session_dirs.sort_by(|a, b| b.cmp(a));
 
-                for dir in session_dirs.into_iter().take(3) {
-                    let ls_log = dir.join("ls-main.log");
-                    if ls_log.exists() {
-                        if let Ok(content) = std::fs::read_to_string(&ls_log) {
-                            for cap in re.captures_iter(&content) {
-                                if let Some(port_match) = cap.get(1) {
-                                    if let Ok(port) = port_match.as_str().parse::<u16>() {
-                                        if seen_ports.insert(port) {
-                                            urls.push(format!("http://127.0.0.1:{}", port));
-                                        }
-                                    }
-                                }
-                            }
+            for dir in session_dirs.into_iter().take(3) {
+                let ls_log = dir.join("ls-main.log");
+                if ls_log.exists()
+                    && let Ok(content) = std::fs::read_to_string(&ls_log)
+                {
+                    for cap in re.captures_iter(&content) {
+                        if let Some(port_match) = cap.get(1)
+                            && let Ok(port) = port_match.as_str().parse::<u16>()
+                            && seen_ports.insert(port)
+                        {
+                            urls.push(format!("http://127.0.0.1:{}", port));
                         }
                     }
                 }

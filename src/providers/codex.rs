@@ -318,12 +318,12 @@ async fn refresh_codex_auth_if_needed(
     }
     updated["last_refresh"] = serde_json::Value::String(chrono::Utc::now().to_rfc3339());
 
-    if let Ok(current) = std::fs::read_to_string(path) {
-        if current != original_content {
-            return serde_json::from_str(&current)
-                .map(Some)
-                .map_err(|error| format!("Codex auth.json changed during refresh: {}", error));
-        }
+    if let Ok(current) = std::fs::read_to_string(path)
+        && current != original_content
+    {
+        return serde_json::from_str(&current)
+            .map(Some)
+            .map_err(|error| format!("Codex auth.json changed during refresh: {}", error));
     }
     write_private_json(path, &updated)?;
     Ok(Some(updated))

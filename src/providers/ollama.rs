@@ -88,15 +88,15 @@ fn find_cookie(account: &AccountContext, allow_browser_cookies: bool) -> Option<
             source_label: "configured session_cookie".to_string(),
         });
     }
-    if let Some(path) = account.setting_path(&["session_file", "sessionFile"]) {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                return Some(CookieHeader {
-                    header: normalize_cookie_header(trimmed, "__Secure-session"),
-                    source_label: "configured session_file".to_string(),
-                });
-            }
+    if let Some(path) = account.setting_path(&["session_file", "sessionFile"])
+        && let Ok(content) = std::fs::read_to_string(&path)
+    {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            return Some(CookieHeader {
+                header: normalize_cookie_header(trimmed, "__Secure-session"),
+                source_label: "configured session_file".to_string(),
+            });
         }
     }
 
@@ -278,14 +278,14 @@ fn parse_ollama_settings(html: &str, id: ProviderId, source_label: String) -> Pr
     let mut session_epoch: Option<i64> = None;
     let mut weekly_epoch: Option<i64> = None;
 
-    if plan.is_none() {
-        if let Some(idx) = html.find("\"plan\":") {
-            let slice = safe_byte_limited_slice(html, idx, 100);
-            plan = regex_lite::Regex::new(r#""plan":\s*"([^"]+)""#)
-                .ok()
-                .and_then(|regex| regex.captures(slice))
-                .and_then(|captures| captures.get(1).map(|value| value.as_str().to_string()));
-        }
+    if plan.is_none()
+        && let Some(idx) = html.find("\"plan\":")
+    {
+        let slice = safe_byte_limited_slice(html, idx, 100);
+        plan = regex_lite::Regex::new(r#""plan":\s*"([^"]+)""#)
+            .ok()
+            .and_then(|regex| regex.captures(slice))
+            .and_then(|captures| captures.get(1).map(|value| value.as_str().to_string()));
     }
 
     let session_idx = html.find("Session usage");

@@ -60,10 +60,10 @@ impl AccountContext {
 
 pub fn expand_home(path: &str) -> PathBuf {
     let trimmed = path.trim();
-    if trimmed == "~" || trimmed.starts_with("~/") {
-        if let Some(home) = crate::utils::home_dir() {
-            return home.join(trimmed.trim_start_matches("~/").trim_start_matches('~'));
-        }
+    if (trimmed == "~" || trimmed.starts_with("~/"))
+        && let Some(home) = crate::utils::home_dir()
+    {
+        return home.join(trimmed.trim_start_matches("~/").trim_start_matches('~'));
     }
     PathBuf::from(trimmed)
 }
@@ -221,10 +221,10 @@ pub fn is_managed_path(id: ProviderId, path: &Path) -> bool {
 
 /// `~/…` form of a path under the home directory, for readable config files.
 pub fn collapse_home(path: &Path) -> String {
-    if let Some(home) = crate::utils::home_dir() {
-        if let Ok(rest) = path.strip_prefix(&home) {
-            return format!("~/{}", rest.display());
-        }
+    if let Some(home) = crate::utils::home_dir()
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rest.display());
     }
     path.display().to_string()
 }

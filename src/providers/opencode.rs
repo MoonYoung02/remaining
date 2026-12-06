@@ -76,10 +76,10 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
     // A local database contains request costs, not the server-side Go quota.
     // Once web credentials are configured, using it as a silent fallback makes
     // a stale estimate look like the authoritative remaining amount.
-    if local_fallback_allowed(credentials_present) {
-        if let Some(result) = local_database_result(id) {
-            return result;
-        }
+    if local_fallback_allowed(credentials_present)
+        && let Some(result) = local_database_result(id)
+    {
+        return result;
     }
 
     let status = if credentials_present {
@@ -278,10 +278,9 @@ async fn fetch_workspace_id_from_server(
 ) -> Option<String> {
     if let Ok(text) =
         server_function_request(client, OPENCODE_WORKSPACES_FN, cookie, "GET", None, timeout).await
+        && let Some(workspace) = extract_workspace_id(&text)
     {
-        if let Some(workspace) = extract_workspace_id(&text) {
-            return Some(workspace);
-        }
+        return Some(workspace);
     }
     let text = server_function_request(
         client,
@@ -985,10 +984,10 @@ fn parse_window_value(value: &serde_json::Value) -> Option<(f64, u64)> {
                 object,
                 &["limit", "total", "quota", "max", "cap", "tokenLimit"],
             );
-            if let (Some(used), Some(limit)) = (used, limit) {
-                if limit > 0.0 {
-                    percent = Some((used / limit) * 100.0);
-                }
+            if let (Some(used), Some(limit)) = (used, limit)
+                && limit > 0.0
+            {
+                percent = Some((used / limit) * 100.0);
             }
         }
         let reset = first_i64_obj(

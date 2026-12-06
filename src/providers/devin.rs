@@ -157,10 +157,9 @@ fn resolve_credentials(account: &AccountContext) -> Option<DevinCredentials> {
     if account
         .setting(&["credentials_file", "auth_file"])
         .is_some()
+        && let Some(credentials) = resolve_credentials_file(account, config_org_id.clone())
     {
-        if let Some(credentials) = resolve_credentials_file(account, config_org_id.clone()) {
-            return Some(credentials);
-        }
+        return Some(credentials);
     }
 
     if let Some(token) = read_env_trim(&["DEVIN_API_TOKEN", "DEVIN_SESSION_TOKEN", "DEVIN_API_KEY"])
@@ -308,8 +307,8 @@ fn parse_user_status(body: &Value, credentials: &DevinCredentials) -> ProviderRe
     ) {
         windows.push(window);
     }
-    if !hide_weekly {
-        if let Some(window) = quota_window(
+    if !hide_weekly
+        && let Some(window) = quota_window(
             plan_status,
             &[
                 "weeklyQuotaRemainingPercent",
@@ -318,9 +317,9 @@ fn parse_user_status(body: &Value, credentials: &DevinCredentials) -> ProviderRe
             &["weeklyQuotaResetAtUnix", "weekly_quota_reset_at_unix"],
             "Weekly",
             WindowType::Weekly,
-        ) {
-            windows.push(window);
-        }
+        )
+    {
+        windows.push(window);
     }
 
     let credits = plan_credits(plan_status, plan_info);

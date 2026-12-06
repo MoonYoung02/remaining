@@ -225,10 +225,10 @@ pub fn agy_program() -> PathBuf {
         &[".local/bin/agy", ".gemini/antigravity-cli/bin/agy"]
     };
     for candidate in candidates {
-        if let Some(path) = home.as_ref().map(|home| home.join(candidate)) {
-            if path.is_file() {
-                return path;
-            }
+        if let Some(path) = home.as_ref().map(|home| home.join(candidate))
+            && path.is_file()
+        {
+            return path;
         }
     }
 
@@ -477,12 +477,12 @@ pub fn login(name: &str, home: &Path) -> Result<(), String> {
     let mut captured: Option<wincred::GenericCredential> = None;
 
     loop {
-        if let Ok(Some(cred)) = guard.read_active() {
-            if !cred.blob.is_empty() {
-                std::thread::sleep(Duration::from_millis(1500));
-                captured = guard.read_active().ok().flatten().or(Some(cred));
-                break;
-            }
+        if let Ok(Some(cred)) = guard.read_active()
+            && !cred.blob.is_empty()
+        {
+            std::thread::sleep(Duration::from_millis(1500));
+            captured = guard.read_active().ok().flatten().or(Some(cred));
+            break;
         }
         match child.try_wait() {
             Ok(Some(_)) => {

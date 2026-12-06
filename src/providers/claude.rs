@@ -194,10 +194,10 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
     let client = reqwest::Client::new();
     let (mut result, access_token) = fetch_usage(&client, options, &source).await;
     result.identity = source.metadata.as_deref().and_then(read_identity);
-    if result.identity.is_none() {
-        if let Some(token) = access_token {
-            result.identity = fetch_profile_identity(&client, &token, options).await;
-        }
+    if result.identity.is_none()
+        && let Some(token) = access_token
+    {
+        result.identity = fetch_profile_identity(&client, &token, options).await;
     }
     result
 }
@@ -918,10 +918,10 @@ fn claude_plan(subscription_type: Option<&str>, rate_limit_tier: Option<&str>) -
         ("ultra", "Claude Ultra"),
     ] {
         if combined.iter().any(|value| value.contains(needle)) {
-            if needle == "max" {
-                if let Some(multiplier) = rate_limit_tier.and_then(max_multiplier) {
-                    return Some(format!("{label} {multiplier}"));
-                }
+            if needle == "max"
+                && let Some(multiplier) = rate_limit_tier.and_then(max_multiplier)
+            {
+                return Some(format!("{label} {multiplier}"));
             }
             return Some(label.to_string());
         }

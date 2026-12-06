@@ -270,10 +270,10 @@ pub fn restore_backup_if_needed() {
     if !backup.exists() {
         return;
     }
-    if let Ok(cred) = load_dpapi_credential(&backup) {
-        if write_generic(AGY_CRED_TARGET, &cred).is_ok() {
-            let _ = std::fs::remove_file(&backup);
-        }
+    if let Ok(cred) = load_dpapi_credential(&backup)
+        && write_generic(AGY_CRED_TARGET, &cred).is_ok()
+    {
+        let _ = std::fs::remove_file(&backup);
     }
 }
 
@@ -387,10 +387,8 @@ impl Drop for CredentialSwapGuard {
             Some(cred) => write_generic(&self.target, cred).is_ok(),
             None => delete_generic(&self.target).is_ok(),
         };
-        if restored {
-            if let Some(backup) = &self.backup_path {
-                let _ = std::fs::remove_file(backup);
-            }
+        if restored && let Some(backup) = &self.backup_path {
+            let _ = std::fs::remove_file(backup);
         }
     }
 }

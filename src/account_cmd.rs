@@ -567,10 +567,11 @@ fn remove_agy(
             );
         }
     }
-    if let Some(launcher) = agy::launcher_path(name) {
-        if agy::launcher_is_ours(&launcher) && std::fs::remove_file(&launcher).is_ok() {
-            println!("Deleted {}.", accounts::collapse_home(&launcher));
-        }
+    if let Some(launcher) = agy::launcher_path(name)
+        && agy::launcher_is_ours(&launcher)
+        && std::fs::remove_file(&launcher).is_ok()
+    {
+        println!("Deleted {}.", accounts::collapse_home(&launcher));
     }
     Ok(())
 }
@@ -677,17 +678,15 @@ fn run_claude_login(config_dir: &Path, login_args: &[String]) -> Result<(), Stri
 fn claude_program() -> PathBuf {
     let on_path = std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("claude").is_file()));
-    if !on_path {
-        if let Some(home) = crate::utils::home_dir() {
-            for candidate in [
-                ".local/bin/claude",
-                ".claude/local/claude",
-                ".npm-global/bin/claude",
-            ] {
-                let path = home.join(candidate);
-                if path.is_file() {
-                    return path;
-                }
+    if !on_path && let Some(home) = crate::utils::home_dir() {
+        for candidate in [
+            ".local/bin/claude",
+            ".claude/local/claude",
+            ".npm-global/bin/claude",
+        ] {
+            let path = home.join(candidate);
+            if path.is_file() {
+                return path;
             }
         }
     }

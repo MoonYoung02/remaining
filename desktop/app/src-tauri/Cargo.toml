@@ -2,7 +2,7 @@
 name = "remaining-desktop"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.86"
+rust-version = "1.89"
 description = "Cross-platform desktop tray indicator for Remaining AI usage quotas."
 
 [lib]
