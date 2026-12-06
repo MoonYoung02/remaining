@@ -8,6 +8,7 @@
 use crate::engine::accounts::{self, AccountContext};
 use crate::engine::registry;
 use crate::engine::snapshot::ProviderId;
+use crate::providers::antigravity_account as agy;
 use crate::providers::claude::{self, CredentialSource};
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -54,6 +55,14 @@ pub enum AccountAction {
         #[arg(last = true)]
         login_args: Vec<String>,
     },
+    /// Run the provider's CLI as an added account (what agy-<name> runs)
+    Run {
+        provider: String,
+        name: String,
+        /// Arguments for the provider's CLI
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Remove an account (and the login files `remaining` created for it)
     Remove {
         provider: String,
@@ -70,16 +79,34 @@ pub fn run(action: AccountAction) -> i32 {
             provider,
             name,
             login_args,
-        } => supported_provider(&provider).and_then(|id| add(id, name, &login_args)),
+        } => supported_provider(&provider).and_then(|id| match id {
+            ProviderId::Antigravity => add_agy(name),
+            _ => add(id, name, &login_args),
+        }),
         AccountAction::List { provider } => match provider {
             Some(provider) => supported_provider(&provider).and_then(|id| list(&[id])),
-            None => list(&[ProviderId::Claude]),
+            None => {
+                let configured = accounts::configured_provider_ids();
+                let mut ids = vec![ProviderId::Claude];
+                if configured.contains(&ProviderId::Antigravity) {
+                    ids.push(ProviderId::Antigravity);
+                }
+                list(&ids)
+            }
         },
         AccountAction::Login {
             provider,
             name,
             login_args,
-        } => supported_provider(&provider).and_then(|id| relogin(id, &name, &login_args)),
+        } => supported_provider(&provider).and_then(|id| match id {
+            ProviderId::Antigravity => relogin_agy(&name),
+            _ => relogin(id, &name, &login_args),
+        }),
+        AccountAction::Run {
+            provider,
+            name,
+            args,
+        } => supported_provider(&provider).and_then(|id| run_as(id, &name, &args)),
         AccountAction::Remove {
             provider,
             name,
@@ -105,8 +132,9 @@ fn supported_provider(spec: &str) -> Result<ProviderId, String> {
     })?;
     match descriptor.id {
         ProviderId::Claude => Ok(ProviderId::Claude),
+        ProviderId::Antigravity => Ok(ProviderId::Antigravity),
         other => Err(format!(
-            "adding accounts is supported for claude only so far; configure {} accounts in {}",
+            "adding accounts is supported for claude and antigravity (gemini, agy) only so far; configure {} accounts in {}",
             other.as_str(),
             config_path_text()
         )),
@@ -257,6 +285,9 @@ fn relogin(id: ProviderId, name: &str, login_args: &[String]) -> Result<(), Stri
 fn remove(id: ProviderId, name: &str, keep_files: bool) -> Result<(), String> {
     let (config_path, mut config) = accounts::read_config_for_edit()?;
     let account = find_account(&config, id, name)?;
+    if id == ProviderId::Antigravity {
+        return remove_agy(&config_path, config, &account, name, keep_files);
+    }
     let source = CredentialSource::resolve(&account);
     accounts::remove_account_entry(&mut config, id, name)
         .ok_or_else(|| format!("no {} account named '{}'", id.as_str(), name))?;
@@ -291,6 +322,10 @@ fn list(ids: &[ProviderId]) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp();
     for &id in ids {
         println!("{}", id.display_name());
+        if id == ProviderId::Antigravity {
+            list_agy();
+            continue;
+        }
         let rows: Vec<_> = accounts::for_provider(id)
             .into_iter()
             .map(|account| {
@@ -352,8 +387,239 @@ fn list(ids: &[ProviderId]) -> Result<(), String> {
     }
     println!();
     println!("Config: {}", accounts::collapse_home(&config_path));
-    println!("Add another: remaining account add claude [--name NAME]");
+    println!("Add another: remaining account add claude|antigravity [--name NAME]");
     Ok(())
+}
+
+fn agy_home(account: &AccountContext) -> Result<PathBuf, String> {
+    account.setting_path(&["home"]).ok_or_else(|| {
+        format!(
+            "'{}' has no \"home\" in {}; only accounts added with `remaining account add antigravity` have one",
+            account.name.clone().unwrap_or_default(),
+            config_path_text()
+        )
+    })
+}
+
+/// The account agy itself is signed in to (keyring, ~/.gemini), as far as
+/// its logs tell.
+fn default_agy_email() -> Option<String> {
+    crate::utils::home_dir().and_then(|home| agy::signed_in_email(&home))
+}
+
+fn add_agy(name: Option<String>) -> Result<(), String> {
+    let id = ProviderId::Antigravity;
+    let (config_path, mut config) = accounts::read_config_for_edit()?;
+    let existing = accounts::configured_accounts(&config, id);
+    if let Some(name) = &name {
+        validate_name(name)?;
+        if existing
+            .iter()
+            .any(|account| account.name.as_deref() == Some(name))
+        {
+            return Err(format!(
+                "an account named '{}' already exists. Use `remaining account login antigravity {}` to sign it in again.",
+                name, name
+            ));
+        }
+    }
+
+    let root = accounts::managed_root(id).ok_or("could not determine the data directory")?;
+    create_private_dir(&root)?;
+    let pending = root.join(format!(".pending-{}", std::process::id()));
+    if pending.exists() {
+        let _ = agy::remove_home(&pending);
+    }
+    let discard = |error: String| {
+        let _ = agy::remove_home(&pending);
+        error
+    };
+
+    println!(
+        "Opening the Google sign-in for Antigravity. Sign in with the account you want to add."
+    );
+    agy::login("pending", &pending).map_err(discard)?;
+    let email = agy::signed_in_email(&pending);
+
+    if let Some(email) = &email {
+        if default_agy_email().as_deref() == Some(email.as_str()) {
+            return Err(discard(format!(
+                "{} is the account plain `agy` is already signed in to; sign in with another one",
+                email
+            )));
+        }
+        for account in &existing {
+            let Ok(home) = agy_home(account) else {
+                continue;
+            };
+            if agy::signed_in_email(&home).as_deref() == Some(email.as_str()) {
+                let token = home.join(agy::TOKEN_FILE);
+                std::fs::rename(pending.join(agy::TOKEN_FILE), &token).map_err(|error| {
+                    discard(format!("could not update {}: {}", token.display(), error))
+                })?;
+                let _ = agy::remove_home(&pending);
+                println!(
+                    "{} is already configured as '{}'; its login was renewed.",
+                    email,
+                    account.name.clone().unwrap_or_default()
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    let taken: Vec<String> = existing
+        .iter()
+        .filter_map(|account| account.name.clone())
+        .collect();
+    let name = match name {
+        Some(name) => name,
+        None => {
+            let base = email
+                .as_deref()
+                .and_then(|email| email.split('@').next())
+                .map(slugify)
+                .filter(|slug| !slug.is_empty())
+                .unwrap_or_else(|| "account".to_string());
+            unique_name(&base, &taken)
+        }
+    };
+    let home = root.join(&name);
+    if home.exists() {
+        return Err(discard(format!(
+            "{} already exists; remove it or pick another --name",
+            home.display()
+        )));
+    }
+    std::fs::rename(&pending, &home)
+        .map_err(|error| discard(format!("could not create {}: {}", home.display(), error)))?;
+    agy::prepare_home(&home)?;
+
+    accounts::add_account_entry(
+        &mut config,
+        id,
+        json!({ "name": name, "home": accounts::collapse_home(&home) }),
+    )?;
+    accounts::write_config(&config_path, &config)?;
+    let launcher = agy::install_launcher(&name);
+
+    println!();
+    println!(
+        "Added {} as '{}'.",
+        email.as_deref().unwrap_or("the account"),
+        name
+    );
+    println!("  home      {}", accounts::collapse_home(&home));
+    println!("  config    {}", accounts::collapse_home(&config_path));
+    match launcher {
+        Ok(path) => println!(
+            "  launcher  {}  (runs agy as this account)",
+            accounts::collapse_home(&path)
+        ),
+        Err(error) => println!("  launcher  not created: {}", error),
+    }
+    println!(
+        "Knowledge, conversations, history, settings and ~/.gemini/config are shared with plain agy."
+    );
+    Ok(())
+}
+
+fn relogin_agy(name: &str) -> Result<(), String> {
+    let (_, config) = accounts::read_config_for_edit()?;
+    let account = find_account(&config, ProviderId::Antigravity, name)?;
+    let home = agy_home(&account)?;
+    let before = agy::signed_in_email(&home);
+    agy::forget_token(&home)?;
+    agy::login(name, &home)?;
+    let after = agy::signed_in_email(&home);
+    match (before, after) {
+        (Some(before), Some(after)) if before != after => {
+            println!("Warning: '{}' was {} and is now {}.", name, before, after)
+        }
+        (_, Some(after)) => println!("'{}' is signed in as {}.", name, after),
+        _ => println!("'{}' is signed in.", name),
+    }
+    Ok(())
+}
+
+fn remove_agy(
+    config_path: &Path,
+    mut config: Value,
+    account: &AccountContext,
+    name: &str,
+    keep_files: bool,
+) -> Result<(), String> {
+    let id = ProviderId::Antigravity;
+    let home = account.setting_path(&["home"]);
+    accounts::remove_account_entry(&mut config, id, name)
+        .ok_or_else(|| format!("no antigravity account named '{}'", name))?;
+    accounts::write_config(config_path, &config)?;
+    println!(
+        "Removed '{}' from {}.",
+        name,
+        accounts::collapse_home(config_path)
+    );
+    if let Some(home) = home {
+        if keep_files || !accounts::is_managed_path(id, &home) {
+            println!("Kept its home in {}.", accounts::collapse_home(&home));
+        } else {
+            agy::remove_home(&home)
+                .map_err(|error| format!("could not delete {}: {}", home.display(), error))?;
+            println!(
+                "Deleted {} (shared data stays in ~/.gemini).",
+                accounts::collapse_home(&home)
+            );
+        }
+    }
+    if let Some(launcher) = agy::launcher_path(name) {
+        if agy::launcher_is_ours(&launcher) && std::fs::remove_file(&launcher).is_ok() {
+            println!("Deleted {}.", accounts::collapse_home(&launcher));
+        }
+    }
+    Ok(())
+}
+
+fn list_agy() {
+    let label = |email: Option<String>| email.unwrap_or_else(|| "unknown account".to_string());
+    for account in accounts::for_provider(ProviderId::Antigravity) {
+        match (&account.name, account.setting_path(&["home"])) {
+            (None, _) => {
+                println!("  {:<14} {}", "(default)", label(default_agy_email()));
+                println!("  {:<14} agy's own login (keyring, ~/.gemini)", "");
+            }
+            (Some(name), Some(home)) => {
+                let state = if agy::has_token(&home) {
+                    format!("signed in; run agy-{}", name)
+                } else {
+                    format!(
+                        "not signed in; run `remaining account login antigravity {}`",
+                        name
+                    )
+                };
+                println!("  {:<14} {}", name, label(agy::signed_in_email(&home)));
+                println!(
+                    "  {:<14} {} ({})",
+                    "",
+                    state,
+                    accounts::collapse_home(&home)
+                );
+            }
+            (Some(name), None) => println!("  {:<14} configured by hand", name),
+        }
+    }
+}
+
+fn run_as(id: ProviderId, name: &str, args: &[String]) -> Result<(), String> {
+    if id != ProviderId::Antigravity {
+        return Err(format!(
+            "use the claude-{} launcher for Claude accounts",
+            name
+        ));
+    }
+    let (_, config) = accounts::read_config_for_edit()?;
+    let account = find_account(&config, id, name)?;
+    let home = agy_home(&account)?;
+    Err(agy::exec(name, &home, args))
 }
 
 fn relative_days(seconds: i64) -> String {

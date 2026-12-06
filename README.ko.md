@@ -41,6 +41,16 @@ remaining account remove claude team
 
 계정마다 `~/.local/share/remaining/accounts/claude/<이름>`에 Claude Code 설정 폴더(`CLAUDE_CONFIG_DIR`)가 따로 생깁니다. 이 폴더는 `~/.claude`의 `settings.json`, 스킬, 에이전트, 플러그인을 같이 씁니다. 그 계정으로 Claude Code를 실행하는 `claude-<이름>` 명령도 `~/.local/bin`에 만들어집니다. Claude Code 자체 로그인(`~/.claude`)도 계속 표시되며, 추가한 계정 중 하나와 같으면 하나로 합쳐집니다. 이 로그인은 읽기만 하고 갱신하지 않으므로 실행 중인 `claude` 세션이 로그아웃되지 않습니다. GNOME 확장에서는 설정 → Accounts의 **Add** 버튼으로 추가할 수 있습니다.
 
+### Antigravity (agy) 계정 여러 개
+
+```sh
+remaining account add antigravity               # 별칭: gemini, agy
+remaining account login antigravity side        # 다시 로그인할 때
+remaining account remove antigravity side
+```
+
+agy는 OS 키링에 로그인 하나만 저장하므로, 추가한 계정마다 `~/.local/share/remaining/accounts/antigravity/<이름>` 아래에 별도 HOME을 두고 연결되지 않는 D-Bus 주소를 넘겨 토큰이 `<home>/.gemini/antigravity-cli/antigravity-oauth-token`에 저장되게 합니다. 나머지 항목은 원래 홈으로 연결됩니다(`~`와 `~/.config`의 항목 중 `~/.config/antigravity` 제외, 그리고 `~/.gemini`의 `config`(스킬·워크플로·훅·MCP), `GEMINI.md`, knowledge, brain, conversations, history, settings). agy가 bash로 실행하는 명령은 `BASH_ENV`를 통해 원래 HOME과 D-Bus를 되찾고, 링크도 같은 방식의 `xdg-open` shim으로 열립니다. `agy-<이름>` (또는 `remaining account run antigravity <이름> -- …`)으로 해당 계정의 agy를 실행합니다.
+
 다른 서비스는 기본적으로 계정 하나를 확인합니다. 같은 종류의 계정을 여러 개 보려면 `~/.config/remaining/config.json`에 나열하세요.
 
 ```json

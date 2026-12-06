@@ -1,8 +1,8 @@
 use crate::engine::FetchOptions;
 use crate::engine::accounts::{self, AccountContext};
 use crate::engine::snapshot::{
-    AccountIdentity, FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaUnit,
-    CreditBalance, QuotaWindow, UsageMetric, WindowType,
+    AccountIdentity, CreditBalance, FetchSource, ProviderId, ProviderResult, ProviderStatus,
+    QuotaUnit, QuotaWindow, UsageMetric, WindowType,
 };
 use crate::utils::network_error_message;
 use serde_json::Value;

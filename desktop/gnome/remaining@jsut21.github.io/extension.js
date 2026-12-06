@@ -33,7 +33,10 @@ const PROVIDER_OPTIONS = [
 const PROVIDER_ORDER = PROVIDER_OPTIONS.map(provider => provider.id);
 const DEFAULT_PROVIDER_IDS = ['codex', 'zai', 'ollama', 'opencode-go', 'antigravity'];
 // Providers whose extra accounts `remaining account add` can sign in.
-const ACCOUNT_PROVIDERS = [{id: 'claude', name: 'Claude'}];
+const ACCOUNT_PROVIDERS = [
+    {id: 'claude', name: 'Claude'},
+    {id: 'antigravity', name: 'Antigravity (agy)'},
+];
 // St.BoxLayout has `orientation` since GNOME 48, which deprecates `vertical`.
 const VERTICAL = 'orientation' in St.BoxLayout.prototype
     ? {orientation: Clutter.Orientation.VERTICAL}
@@ -1157,7 +1160,7 @@ class RemainingIndicator extends PanelMenu.Button {
                 next.set(key, percent);
                 if (previous === undefined || !this._notifyQuota)
                     continue;
-                const label = windowLabelParts(window).label;
+                const label = window.label ?? windowLabelParts(window).label;
                 if (previous > CRITICAL_PERCENT && percent <= CRITICAL_PERCENT)
                     alerts.push(`${name} ${label} down to ${percentText(percent)}`);
                 else if (percent - previous >= RESET_JUMP_PERCENT)
@@ -1879,9 +1882,23 @@ class RemainingIndicator extends PanelMenu.Button {
         const daily = windowByType(provider, 'daily');
         const weekly = windowByType(provider, 'weekly');
         const primary = [five, daily, weekly].filter(Boolean);
-        if (primary.length > 0)
-            return primary;
+        if (primary.length > 0) {
+            if (provider?.provider === 'antigravity')
+                return primary;
+            return [...primary, ...this._scopedSummaryWindows(provider, primary)];
+        }
         return (provider.windows ?? []).slice(0, 2);
+    }
+
+    // Model-scoped pools (Claude's `Weekly (Fable)`) run out on their own, so
+    // the card shows the two tightest next to the shared windows; the rest
+    // stay in the detail view.
+    _scopedSummaryWindows(provider, shown) {
+        const left = window => remainingPercent(window) ?? Infinity;
+        return (provider.windows ?? [])
+            .filter(window => windowLabelParts(window).group && !shown.includes(window))
+            .sort((first, second) => left(first) - left(second))
+            .slice(0, 2);
     }
 
     _providerSummaryMetric(window) {
@@ -1896,7 +1913,9 @@ class RemainingIndicator extends PanelMenu.Button {
         });
         const parts = windowLabelParts(window);
         top.add_child(textLabel(
-            parts.label,
+            parts.group
+                ? `${parts.label} · ${windowGroupLabel(parts.group)}`
+                : parts.label,
             'remaining-provider-summary-metric-label',
             {x_expand: true}
         ));

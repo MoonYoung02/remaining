@@ -23,9 +23,19 @@ fn scope(provider: ProviderId, window: &QuotaWindow) -> Scope<'_> {
     let label = window.label.trim();
     match provider {
         ProviderId::Zai if window.wtype == WindowType::Monthly => Scope::Independent("tools"),
-        // "Gemini 5-hour", "Claude/GPT weekly": the group precedes the window.
+        // Antigravity model groups are independent: primary Gemini windows use
+        // "Gemini 5-hour" / "Gemini weekly", while other pools use parenthesized
+        // groups like "5-hour (Claude/GPT)" / "Weekly (Gemini 4 Argon)".
         ProviderId::Antigravity => {
-            Scope::Independent(label.rsplit_once(' ').map_or(label, |(group, _)| group))
+            if let Some((_, group)) = label
+                .strip_suffix(')')
+                .and_then(|rest| rest.rsplit_once('('))
+                .filter(|(_, group)| !group.trim().is_empty())
+            {
+                Scope::Independent(group.trim())
+            } else {
+                Scope::Independent(label.rsplit_once(' ').map_or(label, |(group, _)| group))
+            }
         }
         _ => match label
             .strip_suffix(')')
@@ -157,11 +167,13 @@ mod tests {
         let windows = [
             window("Gemini 5-hour", WindowType::FiveHours, 100.0),
             window("Gemini weekly", WindowType::Weekly, 50.0),
-            window("Claude/GPT 5-hour", WindowType::FiveHours, 10.0),
+            window("5-hour (Claude/GPT)", WindowType::FiveHours, 10.0),
+            window("Weekly (Claude/GPT)", WindowType::Weekly, 100.0),
+            window("Weekly (Gemini 4 Argon)", WindowType::Weekly, 0.0),
         ];
         assert_eq!(
             blocked_by(ProviderId::Antigravity, &windows),
-            vec![None, Some(0), None]
+            vec![None, Some(0), Some(3), None, None]
         );
     }
 

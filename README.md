@@ -42,6 +42,16 @@ remaining account remove claude team
 
 Each account gets its own Claude Code config dir under `~/.local/share/remaining/accounts/claude/<name>` (a `CLAUDE_CONFIG_DIR`) that shares `settings.json`, skills, agents and plugins with `~/.claude`, plus a `claude-<name>` launcher in `~/.local/bin` that runs Claude Code as that account. Claude Code's own `~/.claude` login is still shown, merged with the matching account when it is one of them, and is only read, never refreshed, so a running `claude` session is never signed out. The GNOME extension has an **Add** button under Settings → Accounts.
 
+### Multiple Antigravity (agy) accounts
+
+```sh
+remaining account add antigravity               # aliases: gemini, agy
+remaining account login antigravity side        # sign an account in again
+remaining account remove antigravity side
+```
+
+agy keeps a single login in the OS keyring, so each added account runs with its own HOME under `~/.local/share/remaining/accounts/antigravity/<name>` and a D-Bus address that does not connect, which makes agy keep that account's token in `<home>/.gemini/antigravity-cli/antigravity-oauth-token`. The rest of that home links back: the entries of `~` and `~/.config` (except `~/.config/antigravity`), and from `~/.gemini` the shared `config` (skills, workflows, hooks, MCP), `GEMINI.md`, knowledge, brain, conversations, history and settings. Commands agy runs through bash get the real HOME and D-Bus back via `BASH_ENV`, and links open through an `xdg-open` shim that does the same. `agy-<name>` (or `remaining account run antigravity <name> -- …`) starts agy as that account.
+
 Other provider kinds check one account by default. To watch several accounts of one kind, list them in `~/.config/remaining/config.json`:
 
 ```json

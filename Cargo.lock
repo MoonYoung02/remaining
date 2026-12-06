@@ -1364,6 +1364,7 @@ name = "remaining"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "base64",
  "cbc",
  "chrono",
  "clap",

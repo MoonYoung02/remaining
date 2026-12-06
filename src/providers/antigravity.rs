@@ -1,7 +1,8 @@
 use crate::engine::FetchOptions;
 use crate::engine::accounts::AccountContext;
 use crate::engine::snapshot::{
-    FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaWindow, WindowType,
+    AccountIdentity, FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaWindow,
+    WindowType,
 };
 use crate::utils::{find_home_file, read_home_file};
 use regex_lite::Regex;
@@ -23,10 +24,31 @@ const CLOUDCODE_QUOTA_URL: &str =
 const LIVE_QUOTA_CACHE_PATH: &str = "/tmp/agy_live_quota.json";
 
 pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
+    // An account added with `remaining account add antigravity` lives in its
+    // own home; only a probe run as that account can see its quota.
+    if let Some(home) = account.setting_path(&["home"]) {
+        return fetch_account_home(options, account, home).await;
+    }
+
+    // Name agy's own login by its email, so it reads apart from added accounts.
+    let mut result = fetch_default(options, account).await;
+    if result.identity.is_none() {
+        result.identity = crate::utils::home_dir()
+            .and_then(|home| super::antigravity_account::signed_in_email(&home))
+            .map(|email| AccountIdentity {
+                id: format!("google:{}", email),
+                email: Some(email),
+                organization: None,
+            });
+    }
+    result
+}
+
+async fn fetch_default(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
     let id = ProviderId::Antigravity;
 
     // 1. Try local cache (from active session statusline or recent CLI execution)
-    if let Some(cached) = try_fetch_from_cache() {
+    if let Some(cached) = try_fetch_from_cache(Path::new(LIVE_QUOTA_CACHE_PATH)) {
         return cached;
     }
 
@@ -103,8 +125,7 @@ pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> Provider
     }
 }
 
-fn try_fetch_from_cache() -> Option<ProviderResult> {
-    let path = std::path::Path::new(LIVE_QUOTA_CACHE_PATH);
+fn try_fetch_from_cache(path: &Path) -> Option<ProviderResult> {
     let metadata = std::fs::metadata(path).ok()?;
     let modified = metadata.modified().ok()?;
     let elapsed = modified.elapsed().ok()?;
@@ -114,11 +135,7 @@ fn try_fetch_from_cache() -> Option<ProviderResult> {
 
     let content = std::fs::read_to_string(path).ok()?;
     let body: Value = serde_json::from_str(&content).ok()?;
-    let parsed = parse_quota_summary(
-        &body,
-        Some("Antigravity".to_string()),
-        "Antigravity Cache".to_string(),
-    );
+    let parsed = parse_quota_summary(&body, None, "Antigravity Cache".to_string());
 
     if parsed.status == ProviderStatus::Available {
         Some(parsed)
@@ -147,7 +164,7 @@ async fn try_fetch_via_cli(timeout: Duration) -> Option<ProviderResult> {
     let agy_bin = find_agy_binary()?;
 
     tokio::task::spawn_blocking(move || {
-        let stdout = run_agy_usage(&agy_bin, timeout)?;
+        let stdout = run_agy_usage(&agy_bin, timeout, None)?;
 
         let body: Value = serde_json::from_slice(&stdout).ok()?;
         let parsed = parse_quota_summary(
@@ -226,7 +243,11 @@ impl Drop for ProbeGroup {
 /// killed once the probe is done or `timeout` passes. agy also gets SIGKILL if
 /// remaining dies without cleaning up (SIGKILL from a watchdog): offline it
 /// would otherwise wait for its login page forever.
-fn run_agy_usage(agy_bin: &Path, timeout: Duration) -> Option<Vec<u8>> {
+fn run_agy_usage(
+    agy_bin: &Path,
+    timeout: Duration,
+    account: Option<(&str, &Path)>,
+) -> Option<Vec<u8>> {
     let parent = std::process::id() as libc::pid_t;
     let mut command = Command::new(agy_bin);
     command
@@ -250,6 +271,10 @@ fn run_agy_usage(agy_bin: &Path, timeout: Duration) -> Option<Vec<u8>> {
             }
             Ok(())
         });
+    }
+    if let Some((name, home)) = account {
+        super::antigravity_account::apply_env(&mut command, name, home);
+        command.current_dir(home);
     }
     if let Some(path) = path_without_browser() {
         command.env("PATH", path);
@@ -306,6 +331,85 @@ fn path_without_browser() -> Option<String> {
 
     let inherited = std::env::var("PATH").unwrap_or_default();
     Some(format!("{}:{}", dir.display(), inherited))
+}
+
+/// Statusline cache of a named account: the launcher exports the account
+/// name, and the shared statusline script keys its cache by it.
+fn account_cache_path(name: &str) -> PathBuf {
+    PathBuf::from(format!("/tmp/agy_live_quota-{}.json", name))
+}
+
+async fn fetch_account_home(
+    options: &FetchOptions,
+    account: &AccountContext,
+    home: PathBuf,
+) -> ProviderResult {
+    use super::antigravity_account as agy;
+    let name = account.name.clone().unwrap_or_default();
+    let email = agy::signed_in_email(&home);
+    let identity = email.clone().map(|email| AccountIdentity {
+        id: format!("google:{}", email),
+        email: Some(email),
+        organization: None,
+    });
+    let label = crate::engine::accounts::collapse_home(&home);
+
+    let cache = account_cache_path(&name);
+    let mut result = try_fetch_from_cache(&cache);
+    if result.is_none() && agy::has_token(&home) {
+        let timeout = *options.timeout;
+        let probe_name = name.clone();
+        let probe_home = home.clone();
+        result = tokio::task::spawn_blocking(move || {
+            let stdout = run_agy_usage(
+                &agy::agy_program(),
+                timeout,
+                Some((&probe_name, &probe_home)),
+            )?;
+            let body: Value = serde_json::from_slice(&stdout).ok()?;
+            let parsed = parse_quota_summary(&body, None, String::new());
+            (parsed.status == ProviderStatus::Available).then(|| {
+                let _ = std::fs::write(account_cache_path(&probe_name), &stdout);
+                parsed
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+
+    let mut result = result.unwrap_or_else(|| {
+        let error = if agy::has_token(&home) {
+            format!(
+                "agy did not answer as '{}'; run agy-{} once to check its login",
+                name, name
+            )
+        } else {
+            format!(
+                "Not signed in. Run `remaining account login antigravity {}`.",
+                name
+            )
+        };
+        ProviderResult {
+            provider: ProviderId::Antigravity,
+            name: "Antigravity".to_string(),
+            status: ProviderStatus::AuthRequired,
+            error: Some(error),
+            plan: None,
+            source: Some(FetchSource::Cli),
+            source_label: None,
+            windows: vec![],
+            credits: vec![],
+            metrics: vec![],
+            account: None,
+            key: None,
+            identity: None,
+            fetched_at: chrono::Local::now(),
+        }
+    });
+    result.source_label = Some(label);
+    result.identity = identity;
+    result
 }
 
 fn discover_language_server_urls(account: &AccountContext) -> Vec<String> {
@@ -452,12 +556,14 @@ pub fn parse_quota_summary(
         .or_else(|| body.get("command").and_then(|c| c.get("data")))
         .unwrap_or(body);
 
-    let plan = plan.or_else(|| {
-        body.get("plan_tier")
-            .or_else(|| body.get("plan"))
-            .and_then(Value::as_str)
-            .map(|s| s.to_string())
-    });
+    let plan = plan
+        .or_else(|| {
+            body.get("plan_tier")
+                .or_else(|| body.get("plan"))
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+        })
+        .or_else(|| Some("Antigravity".to_string()));
 
     let groups = root.get("groups").and_then(Value::as_array);
 
@@ -470,18 +576,7 @@ pub fn parse_quota_summary(
                 .and_then(Value::as_str)
                 .unwrap_or("");
 
-            let group_prefix = if group_name.to_ascii_lowercase().contains("gemini") {
-                "Gemini"
-            } else if group_name.to_ascii_lowercase().contains("claude")
-                || group_name.to_ascii_lowercase().contains("gpt")
-                || group_name.to_ascii_lowercase().contains("3p")
-            {
-                "Claude/GPT"
-            } else if !group_name.is_empty() {
-                group_name
-            } else {
-                "Model"
-            };
+            let pool = classify_group_name(group_name);
 
             let buckets = group.get("buckets").and_then(Value::as_array);
             if let Some(buckets) = buckets {
@@ -500,17 +595,23 @@ pub fn parse_quota_summary(
                         .unwrap_or("")
                         .to_ascii_lowercase();
 
-                    let (wtype, window_suffix) = if window_str == "5h" || bucket_id.contains("5h") {
-                        (WindowType::FiveHours, "5-hour")
-                    } else if window_str == "weekly" || bucket_id.contains("weekly") {
-                        (WindowType::Weekly, "weekly")
-                    } else if window_str == "monthly" || bucket_id.contains("monthly") {
-                        (WindowType::Monthly, "monthly")
-                    } else {
-                        (WindowType::Other, "quota")
-                    };
+                    let (wtype, primary_suffix, scoped_prefix) =
+                        if window_str == "5h" || bucket_id.contains("5h") {
+                            (WindowType::FiveHours, "5-hour", "5-hour")
+                        } else if window_str == "weekly" || bucket_id.contains("weekly") {
+                            (WindowType::Weekly, "weekly", "Weekly")
+                        } else if window_str == "monthly" || bucket_id.contains("monthly") {
+                            (WindowType::Monthly, "monthly", "Monthly")
+                        } else {
+                            (WindowType::Other, "quota", "Quota")
+                        };
 
-                    let label = format!("{} {}", group_prefix, window_suffix);
+                    let bucket_pool = if bucket_id.contains("argon") {
+                        AntigravityPool::Scoped("Gemini 4 Argon")
+                    } else {
+                        pool
+                    };
+                    let label = format_pool_label(bucket_pool, primary_suffix, scoped_prefix);
                     if !seen_labels.insert(label.clone()) {
                         continue;
                     }
@@ -554,28 +655,19 @@ pub fn parse_quota_summary(
     } else if let Some(quota_map) = root.get("quota").and_then(Value::as_object) {
         for (bucket_id, bucket_val) in quota_map {
             let bucket_id_lower = bucket_id.to_ascii_lowercase();
-            let group_prefix = if bucket_id_lower.contains("gemini") {
-                "Gemini"
-            } else if bucket_id_lower.contains("3p")
-                || bucket_id_lower.contains("claude")
-                || bucket_id_lower.contains("gpt")
-            {
-                "Claude/GPT"
-            } else {
-                "Model"
-            };
+            let pool = classify_bucket_id(&bucket_id_lower);
 
-            let (wtype, window_suffix) = if bucket_id_lower.contains("5h") {
-                (WindowType::FiveHours, "5-hour")
+            let (wtype, primary_suffix, scoped_prefix) = if bucket_id_lower.contains("5h") {
+                (WindowType::FiveHours, "5-hour", "5-hour")
             } else if bucket_id_lower.contains("weekly") {
-                (WindowType::Weekly, "weekly")
+                (WindowType::Weekly, "weekly", "Weekly")
             } else if bucket_id_lower.contains("monthly") {
-                (WindowType::Monthly, "monthly")
+                (WindowType::Monthly, "monthly", "Monthly")
             } else {
-                (WindowType::Other, "quota")
+                (WindowType::Other, "quota", "Quota")
             };
 
-            let label = format!("{} {}", group_prefix, window_suffix);
+            let label = format_pool_label(pool, primary_suffix, scoped_prefix);
             if !seen_labels.insert(label.clone()) {
                 continue;
             }
@@ -614,10 +706,23 @@ pub fn parse_quota_summary(
         }
     }
 
-    // Prioritize Gemini models first (so GNOME panel indicator displays Gemini by default)
-    // and sort 5-hour limit before weekly limit.
+    // Prioritize primary Gemini windows first, then Claude/GPT, then other model
+    // groups (e.g., Gemini 4 Argon), sorting 5-hour before weekly within each group.
     windows.sort_by_key(|w| {
-        let is_gemini = w.label.to_ascii_lowercase().contains("gemini");
+        let lower = w.label.to_ascii_lowercase();
+        let group_order = if !w.label.ends_with(')') && lower.starts_with("gemini") {
+            0
+        } else if lower.contains("(claude/gpt)") {
+            1
+        } else {
+            2
+        };
+        let group_key = w
+            .label
+            .strip_suffix(')')
+            .and_then(|rest| rest.rsplit_once('('))
+            .map(|(_, group)| group.to_ascii_lowercase())
+            .unwrap_or_default();
         let type_order = match w.wtype {
             WindowType::FiveHours => 0,
             WindowType::Daily => 1,
@@ -625,7 +730,7 @@ pub fn parse_quota_summary(
             WindowType::Monthly => 3,
             _ => 4,
         };
-        (!is_gemini, type_order)
+        (group_order, group_key, type_order)
     });
 
     if windows.is_empty() {
@@ -647,6 +752,58 @@ pub fn parse_quota_summary(
         key: None,
         identity: None,
         fetched_at: chrono::Local::now(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AntigravityPool<'a> {
+    PrimaryGemini,
+    Scoped(&'a str),
+}
+
+fn classify_group_name(group_name: &str) -> AntigravityPool<'_> {
+    let lower = group_name.to_ascii_lowercase();
+    if lower.contains("argon") {
+        let trimmed = group_name.trim();
+        AntigravityPool::Scoped(if trimmed.is_empty() {
+            "Gemini 4 Argon"
+        } else {
+            trimmed
+        })
+    } else if lower.contains("gemini") {
+        AntigravityPool::PrimaryGemini
+    } else if lower.contains("claude") || lower.contains("gpt") || lower.contains("3p") {
+        AntigravityPool::Scoped("Claude/GPT")
+    } else if !group_name.trim().is_empty() {
+        AntigravityPool::Scoped(group_name.trim())
+    } else {
+        AntigravityPool::Scoped("Model")
+    }
+}
+
+fn classify_bucket_id(bucket_id_lower: &str) -> AntigravityPool<'static> {
+    if bucket_id_lower.contains("argon") {
+        AntigravityPool::Scoped("Gemini 4 Argon")
+    } else if bucket_id_lower.contains("gemini") {
+        AntigravityPool::PrimaryGemini
+    } else if bucket_id_lower.contains("3p")
+        || bucket_id_lower.contains("claude")
+        || bucket_id_lower.contains("gpt")
+    {
+        AntigravityPool::Scoped("Claude/GPT")
+    } else {
+        AntigravityPool::Scoped("Model")
+    }
+}
+
+fn format_pool_label(
+    pool: AntigravityPool<'_>,
+    primary_suffix: &str,
+    scoped_prefix: &str,
+) -> String {
+    match pool {
+        AntigravityPool::PrimaryGemini => format!("Gemini {}", primary_suffix),
+        AntigravityPool::Scoped(group) => format!("{} ({})", scoped_prefix, group),
     }
 }
 
@@ -700,7 +857,7 @@ pub(crate) mod tests {
         let claude_5h = result
             .windows
             .iter()
-            .find(|w| w.label == "Claude/GPT 5-hour")
+            .find(|w| w.label == "5-hour (Claude/GPT)")
             .expect("Claude/GPT 5-hour window");
         assert_eq!(claude_5h.wtype, WindowType::FiveHours);
         assert_eq!(claude_5h.remaining, 100);
@@ -731,7 +888,7 @@ pub(crate) mod tests {
         let claude_weekly = result
             .windows
             .iter()
-            .find(|w| w.label == "Claude/GPT weekly")
+            .find(|w| w.label == "Weekly (Claude/GPT)")
             .expect("Claude/GPT weekly window");
         assert_eq!(claude_weekly.remaining, 100);
     }
@@ -817,10 +974,74 @@ pub(crate) mod tests {
         let c_weekly = result
             .windows
             .iter()
-            .find(|w| w.label == "Claude/GPT weekly")
+            .find(|w| w.label == "Weekly (Claude/GPT)")
             .unwrap();
         assert_eq!(c_weekly.remaining, 100);
         assert_eq!(c_weekly.wtype, WindowType::Weekly);
+    }
+
+    #[test]
+    fn separates_argon_from_gemini_weekly_in_cache_and_cli() {
+        let cache_json = r#"{
+            "product": "antigravity",
+            "plan_tier": "Google AI Pro",
+            "quota": {
+                "3p-5h": {"remaining_fraction": 1.0, "reset_time": "2026-11-21T17:24:47Z"},
+                "3p-weekly": {"remaining_fraction": 0.35, "reset_time": "2026-11-26T14:42:28Z"},
+                "gemini-5h": {"remaining_fraction": 0.99, "reset_time": "2026-11-21T13:52:27Z"},
+                "gemini-argon-wtu-weekly": {"remaining_fraction": 1.0, "reset_time": "2026-11-28T12:24:47Z"},
+                "gemini-weekly": {"remaining_fraction": 0.42, "reset_time": "2026-11-28T08:52:27Z"}
+            }
+        }"#;
+        let cache_body: Value = serde_json::from_str(cache_json).unwrap();
+        let cache_res = parse_quota_summary(&cache_body, None, "Cache".to_string());
+        assert_eq!(cache_res.plan, Some("Google AI Pro".to_string()));
+        assert_eq!(cache_res.windows.len(), 5);
+        assert_eq!(cache_res.windows[0].label, "Gemini 5-hour");
+        assert_eq!(cache_res.windows[1].label, "Gemini weekly");
+        assert_eq!(cache_res.windows[1].remaining, 42);
+        assert_eq!(cache_res.windows[2].label, "5-hour (Claude/GPT)");
+        assert_eq!(cache_res.windows[3].label, "Weekly (Claude/GPT)");
+        assert_eq!(cache_res.windows[3].remaining, 35);
+        assert_eq!(cache_res.windows[4].label, "Weekly (Gemini 4 Argon)");
+        assert_eq!(cache_res.windows[4].remaining, 100);
+
+        let cli_json = r#"{
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.42, "reset_time": "2026-11-28T08:52:27Z"},
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.99, "reset_time": "2026-11-21T13:52:27Z"}
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.35, "reset_time": "2026-11-26T14:42:28Z"},
+                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "2026-11-21T17:24:47Z"}
+                            ]
+                        },
+                        {
+                            "name": "Gemini 4 Argon",
+                            "buckets": [
+                                {"id": "gemini-argon-wtu-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "2026-11-28T12:24:47Z"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let cli_body: Value = serde_json::from_str(cli_json).unwrap();
+        let cli_res = parse_quota_summary(&cli_body, None, "CLI".to_string());
+        assert_eq!(cli_res.windows.len(), 5);
+        assert_eq!(cli_res.windows[1].label, "Gemini weekly");
+        assert_eq!(cli_res.windows[1].remaining, 42);
+        assert_eq!(cli_res.windows[4].label, "Weekly (Gemini 4 Argon)");
+        assert_eq!(cli_res.windows[4].remaining, 100);
     }
 
     #[test]
