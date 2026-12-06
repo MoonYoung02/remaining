@@ -9,6 +9,7 @@ use remaining::engine::snapshot::ProviderId;
 use remaining::output::json::results_json;
 use serde::Serialize;
 use settings::{DesktopSettings, load_settings, save_settings};
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
