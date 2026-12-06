@@ -13,7 +13,11 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: dtolnay/rust-toolchain@2767295e193a2ee92d23c1ff586f596cb6d94a7a # 1.86.0
@@ -22,10 +26,12 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
       - name: Install desktop check dependencies
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install --yes jq libglib2.0-bin shellcheck
       - name: Format
+        if: matrix.os == 'ubuntu-24.04'
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -34,11 +40,43 @@ jobs:
       - name: Release build
         run: cargo build --release --locked
       - name: Package
+        if: matrix.os == 'ubuntu-24.04'
         run: cargo package --locked
       - name: Desktop integration checks
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           bash -n desktop/gnome/install.sh desktop/gnome/uninstall.sh desktop/waybar/remaining-waybar.sh
           shellcheck desktop/gnome/install.sh desktop/gnome/uninstall.sh desktop/waybar/remaining-waybar.sh
           node --check desktop/gnome/remaining@jsut21.github.io/extension.js
           glib-compile-schemas --strict --dry-run desktop/gnome/remaining@jsut21.github.io/schemas
           jq empty desktop/gnome/remaining@jsut21.github.io/metadata.json schemas/remaining.schema.json
+
+  test-desktop-app:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/app/package-lock.json
+      - uses: dtolnay/rust-toolchain@2767295e193a2ee92d23c1ff586f596cb6d94a7a # 1.86.0
+        with:
+          toolchain: 1.86.0
+          components: clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+        with:
+          workspaces: desktop/app/src-tauri
+      - name: Build frontend
+        working-directory: desktop/app
+        run: |
+          npm ci
+          npm run build
+      - name: Check Tauri Rust crate
+        run: |
+          cargo clippy --manifest-path desktop/app/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path desktop/app/src-tauri/Cargo.toml --locked

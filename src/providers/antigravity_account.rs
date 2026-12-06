@@ -18,7 +18,6 @@
 //! bash get the real HOME and D-Bus back from a BASH_ENV file, and links agy
 //! opens go through an xdg-open that does the same.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -66,6 +65,10 @@ const SHARED_CLI: &[&str] = &[
 ];
 
 pub const TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+#[cfg(windows)]
+pub const WINCRED_FILE: &str = ".gemini/antigravity-cli/antigravity-wincred.dpapi";
+#[cfg(windows)]
+const EMAIL_FILE: &str = ".gemini/antigravity-cli/account-email.txt";
 
 fn real_home() -> Option<PathBuf> {
     std::env::var_os(REAL_HOME_ENV)
@@ -76,7 +79,7 @@ fn real_home() -> Option<PathBuf> {
 
 fn link_if_missing(target: &Path, link: &Path) {
     if std::fs::symlink_metadata(link).is_err() {
-        let _ = std::os::unix::fs::symlink(target, link);
+        let _ = crate::platform::fs::symlink_any(target, link);
     }
 }
 
@@ -109,7 +112,7 @@ fn write_if_changed(path: &Path, content: &str, mode: u32) -> std::io::Result<()
     if std::fs::read_to_string(path).ok().as_deref() != Some(content) {
         std::fs::write(path, content)?;
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    crate::platform::fs::set_file_mode(path, mode)
 }
 
 fn shim_dir(home: &Path) -> PathBuf {
@@ -139,7 +142,7 @@ pub fn prepare_home(home: &Path) -> Result<(), String> {
     ] {
         std::fs::create_dir_all(&dir).map_err(|error| fail(&dir, error))?;
     }
-    let _ = std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700));
+    let _ = crate::platform::fs::set_file_mode(home, 0o700);
 
     mirror_dir(&real, home, OWN_TOP);
     mirror_dir(&real.join(".config"), &home.join(".config"), OWN_CONFIG);
@@ -202,29 +205,145 @@ pub fn apply_env(command: &mut Command, name: &str, home: &Path) {
         .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
         .env("BASH_ENV", bash_env_file(home))
         .env("PATH", path)
-        .env(ACCOUNT_ENV, name);
+        .env(ACCOUNT_ENV, name)
+        .env_remove("ANTIGRAVITY_LS_ADDRESS")
+        .env_remove("ANTIGRAVITY_CSRF_TOKEN");
+    #[cfg(windows)]
+    command.env("USERPROFILE", home);
 }
 
 pub fn agy_program() -> PathBuf {
     let home = real_home();
-    for candidate in [".local/bin/agy", ".gemini/antigravity-cli/bin/agy"] {
+    let candidates: &[&str] = if cfg!(windows) {
+        &[
+            ".local/bin/agy.exe",
+            ".local/bin/agy.cmd",
+            ".gemini/antigravity-cli/bin/agy.exe",
+            ".gemini/antigravity-cli/bin/agy.cmd",
+        ]
+    } else {
+        &[".local/bin/agy", ".gemini/antigravity-cli/bin/agy"]
+    };
+    for candidate in candidates {
         if let Some(path) = home.as_ref().map(|home| home.join(candidate)) {
             if path.is_file() {
                 return path;
             }
         }
     }
+
+    #[cfg(windows)]
+    if let Some(local_app_data) = dirs::data_local_dir() {
+        let link = local_app_data.join("Microsoft/WinGet/Links/agy.exe");
+        if link.is_file() {
+            return link;
+        }
+        let packages = local_app_data.join("Microsoft/WinGet/Packages");
+        if let Ok(entries) = std::fs::read_dir(packages) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("Google.AntigravityCLI") {
+                    let candidate = entry.path().join("agy.exe");
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    for dir in ["/usr/local/bin/agy", "/usr/bin/agy"] {
+        let p = PathBuf::from(dir);
+        if p.is_file() {
+            return p;
+        }
+    }
+
     PathBuf::from("agy")
 }
 
 pub fn has_token(home: &Path) -> bool {
+    #[cfg(windows)]
+    if std::fs::metadata(home.join(WINCRED_FILE)).is_ok_and(|meta| meta.len() > 0) {
+        return true;
+    }
     std::fs::metadata(home.join(TOKEN_FILE)).is_ok_and(|meta| meta.len() > 0)
 }
 
-/// Email of the signed-in account: the token's id_token claims, else the
-/// newest agy log that names it.
+/// Email of the signed-in account: cached email file (Windows), the token's
+/// id_token claims, else the newest agy log that names it.
 pub fn signed_in_email(home: &Path) -> Option<String> {
+    #[cfg(windows)]
+    if let Ok(text) = std::fs::read_to_string(home.join(EMAIL_FILE)) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
     email_from_token(&home.join(TOKEN_FILE)).or_else(|| email_from_logs(home))
+}
+
+#[cfg(windows)]
+fn extract_email_from_blob(blob: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(blob).ok()?.trim();
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    find_email(&value)
+}
+
+#[cfg(windows)]
+fn save_cached_email(home: &Path, email: &str) {
+    let trimmed = email.trim();
+    if !trimmed.is_empty() {
+        let _ = std::fs::write(home.join(EMAIL_FILE), trimmed);
+    }
+}
+
+pub fn with_default_credential<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> T,
+{
+    #[cfg(windows)]
+    {
+        let _lock = crate::platform::wincred::AgyCredentialLock::acquire(
+            std::time::Duration::from_secs(30),
+        )?;
+        Ok(f())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(f())
+    }
+}
+
+pub fn with_account_credential<T, F>(home: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> T,
+{
+    #[cfg(windows)]
+    {
+        use crate::platform::wincred;
+        let cred_path = home.join(WINCRED_FILE);
+        let saved = wincred::load_dpapi_credential(&cred_path)?;
+        let guard = wincred::CredentialSwapGuard::begin(std::time::Duration::from_secs(30))?;
+        guard.activate(&saved)?;
+        let out = f();
+        if let Ok(Some(updated)) = guard.read_active() {
+            if !updated.blob.is_empty() && updated.blob != saved.blob {
+                let _ = wincred::save_dpapi_credential(&cred_path, &updated);
+            }
+            if let Some(email) = extract_email_from_blob(&updated.blob) {
+                save_cached_email(home, &email);
+            }
+        }
+        drop(guard);
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = home;
+        Ok(f())
+    }
 }
 
 fn email_from_token(path: &Path) -> Option<String> {
@@ -292,6 +411,7 @@ fn email_from_logs(home: &Path) -> Option<String> {
 
 /// Signs the account in: agy's print mode starts its OAuth flow in the
 /// browser when it has no token, then runs /usage.
+#[cfg(not(windows))]
 pub fn login(name: &str, home: &Path) -> Result<(), String> {
     prepare_home(home)?;
     let mut command = Command::new(agy_program());
@@ -320,8 +440,121 @@ pub fn login(name: &str, home: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Signs the account in on Windows by temporarily backing up and clearing the
+/// active Windows Credential Manager entry, launching `agy.exe` without
+/// arguments (the official interactive sign-in flow), watching for the new
+/// credential to appear in Credential Manager, saving it into DPAPI storage,
+/// and immediately restoring the primary account.
+#[cfg(windows)]
+pub fn login(name: &str, home: &Path) -> Result<(), String> {
+    use crate::platform::wincred;
+    use std::os::windows::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    prepare_home(home)?;
+    let guard = wincred::CredentialSwapGuard::begin(Duration::from_secs(30))?;
+    guard.clear_active()?;
+
+    let mut command = Command::new(agy_program());
+    command
+        .current_dir(home)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    apply_env(&mut command, name, home);
+
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "Antigravity CLI (agy) is not installed or not on PATH".to_string()
+        } else {
+            format!("could not run agy: {}", error)
+        }
+    })?;
+
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut captured: Option<wincred::GenericCredential> = None;
+
+    loop {
+        if let Ok(Some(cred)) = guard.read_active() {
+            if !cred.blob.is_empty() {
+                std::thread::sleep(Duration::from_millis(1500));
+                captured = guard.read_active().ok().flatten().or(Some(cred));
+                break;
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                captured = guard
+                    .read_active()
+                    .ok()
+                    .flatten()
+                    .filter(|c| !c.blob.is_empty());
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            _ => break,
+        }
+    }
+
+    let pid = child.id();
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = child.wait();
+
+    let Some(new_cred) = captured.filter(|c| !c.blob.is_empty()) else {
+        return Err("the agy login did not complete".to_string());
+    };
+
+    wincred::save_dpapi_credential(&home.join(WINCRED_FILE), &new_cred)?;
+    if let Some(email) = extract_email_from_blob(&new_cred.blob).or_else(|| email_from_logs(home)) {
+        save_cached_email(home, &email);
+    }
+    drop(guard);
+    Ok(())
+}
+
+pub fn move_token(from_home: &Path, to_home: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let src = from_home.join(WINCRED_FILE);
+        let dst = to_home.join(WINCRED_FILE);
+        std::fs::rename(&src, &dst)
+            .map_err(|error| format!("could not update {}: {}", dst.display(), error))?;
+        let src_email = from_home.join(EMAIL_FILE);
+        if src_email.exists() {
+            let _ = std::fs::rename(&src_email, to_home.join(EMAIL_FILE));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let dst = to_home.join(TOKEN_FILE);
+        std::fs::rename(from_home.join(TOKEN_FILE), &dst)
+            .map_err(|error| format!("could not update {}: {}", dst.display(), error))
+    }
+}
+
 /// Moves an earlier token aside so that the next agy run signs in again.
 pub fn forget_token(home: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let wincred_file = home.join(WINCRED_FILE);
+        if wincred_file.exists() {
+            std::fs::rename(&wincred_file, wincred_file.with_extension("old")).map_err(
+                |error| format!("could not move {} aside: {}", wincred_file.display(), error),
+            )?;
+        }
+        let _ = std::fs::remove_file(home.join(EMAIL_FILE));
+    }
     let token = home.join(TOKEN_FILE);
     if token.exists() {
         std::fs::rename(&token, token.with_extension("old"))
@@ -352,7 +585,12 @@ pub fn remove_home(home: &Path) -> std::io::Result<()> {
 }
 
 pub fn launcher_path(name: &str) -> Option<PathBuf> {
-    real_home().map(|home| home.join(".local/bin").join(format!("agy-{}", name)))
+    let filename = if cfg!(windows) {
+        format!("agy-{}.cmd", name)
+    } else {
+        format!("agy-{}", name)
+    };
+    real_home().map(|home| home.join(".local/bin").join(filename))
 }
 
 pub fn launcher_is_ours(path: &Path) -> bool {
@@ -366,29 +604,46 @@ pub fn install_launcher(name: &str) -> Result<PathBuf, String> {
         return Err(format!("{} already exists", path.display()));
     }
     let remaining = std::env::current_exe().map_err(|error| error.to_string())?;
-    let script = format!(
-        "#!/bin/sh\n{MARKER} (antigravity account '{name}')\nexec '{}' account run antigravity '{name}' -- \"$@\"\n",
-        remaining.display()
-    );
+    let script = if cfg!(windows) {
+        format!(
+            "@echo off\r\nrem {MARKER} (antigravity account '{name}')\r\n\"{}\" account run antigravity \"{name}\" -- %*\r\n",
+            remaining.display()
+        )
+    } else {
+        format!(
+            "#!/bin/sh\n{MARKER} (antigravity account '{name}')\nexec '{}' account run antigravity '{name}' -- \"$@\"\n",
+            remaining.display()
+        )
+    };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     std::fs::write(&path, script).map_err(|error| error.to_string())?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .map_err(|error| error.to_string())?;
+    crate::platform::fs::set_file_mode(&path, 0o755).map_err(|error| error.to_string())?;
     Ok(path)
 }
 
-/// Replaces this process with agy running as the account.
+/// Replaces this process (Unix) or runs and exits with status (Windows) as the account.
 pub fn exec(name: &str, home: &Path, args: &[String]) -> String {
-    use std::os::unix::process::CommandExt;
     if let Err(error) = prepare_home(home) {
         return error;
     }
     let mut command = Command::new(agy_program());
     command.args(args);
     apply_env(&mut command, name, home);
-    format!("could not start agy: {}", command.exec())
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        format!("could not start agy: {}", command.exec())
+    }
+    #[cfg(not(unix))]
+    {
+        match with_account_credential(home, || command.status()) {
+            Ok(Ok(status)) => std::process::exit(status.code().unwrap_or(1)),
+            Ok(Err(error)) => format!("could not start agy: {}", error),
+            Err(error) => error,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +660,7 @@ mod tests {
         assert_eq!(find_email(&serde_json::json!({"a": 1})), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepared_home_links_shared_items_and_keeps_secrets_own() {
         let base = std::env::temp_dir().join(format!("remaining-agy-test-{}", std::process::id()));

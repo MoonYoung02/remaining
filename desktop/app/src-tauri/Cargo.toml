@@ -1,0 +1,24 @@
+[package]
+name = "remaining-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "Cross-platform desktop tray indicator for Remaining AI usage quotas."
+
+[lib]
+name = "remaining_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+remaining = { path = "../../.." }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+dirs = "5"
+chrono = { version = "0.4", features = ["serde"] }

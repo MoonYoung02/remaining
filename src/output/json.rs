@@ -104,7 +104,7 @@ fn credit_json(credit: &CreditBalance) -> Value {
     obj
 }
 
-fn results_json(results: &[ProviderResult]) -> Value {
+pub fn results_json(results: &[ProviderResult]) -> Value {
     let arr: Vec<Value> = results
         .iter()
         .map(|r| {

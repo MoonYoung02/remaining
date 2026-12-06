@@ -85,6 +85,7 @@ enum Command {
 }
 
 pub async fn run() {
+    let _ = console::Term::stdout().features().is_msys_tty();
     let cli = Cli::parse();
 
     if let Some(Command::Account { action }) = cli.command {
@@ -189,8 +190,8 @@ pub async fn run() {
     }
 }
 
-/// Resolves on Ctrl+C or SIGTERM (how the GNOME extension cancels a refresh)
-/// with the exit code for it.
+/// Resolves on Ctrl+C or SIGTERM (Unix) with the exit code for it.
+#[cfg(unix)]
 async fn shutdown_signal() -> i32 {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -215,6 +216,15 @@ async fn shutdown_signal() -> i32 {
         }
         _ = terminate => 143,
     }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() -> i32 {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        eprintln!("Could not listen for Ctrl+C: {error}");
+        std::future::pending::<()>().await;
+    }
+    130
 }
 
 /// Exits on a shutdown signal. Probes in their own process group (agy) do not

@@ -13,8 +13,15 @@ keywords = ["ai", "usage", "quota", "gnome", "cli"]
 categories = ["command-line-utilities"]
 exclude = ["/.github/**", "/designs/*.pen", "/designs/export*/**", "/designs/review/**"]
 
+[lib]
+name = "remaining"
+path = "src/lib.rs"
+
+[[bin]]
+name = "remaining"
+path = "src/main.rs"
+
 [dependencies]
-libc = "0.2"
 base64 = "0.22"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -26,11 +33,22 @@ dirs = "5"
 rusqlite = { version = "0.31", features = ["bundled"] }
 console = "0.15"
 regex-lite = "0.1"
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
 aes = "0.8"
 cbc = "0.1"
 sha1 = "0.10"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", features = ["simple"] }
+
+[target.'cfg(windows)'.dependencies]
+aes-gcm = "0.10"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+] }
 
 [profile.release]
 strip = true

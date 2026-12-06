@@ -9,8 +9,12 @@ use regex_lite::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -21,7 +25,9 @@ const ANTIGRAVITY_RPC_PATH: &str =
 const CLOUDCODE_QUOTA_URL: &str =
     "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 
-const LIVE_QUOTA_CACHE_PATH: &str = "/tmp/agy_live_quota.json";
+fn live_quota_cache_path() -> PathBuf {
+    std::env::temp_dir().join("agy_live_quota.json")
+}
 
 pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
     // An account added with `remaining account add antigravity` lives in its
@@ -48,7 +54,7 @@ async fn fetch_default(options: &FetchOptions, account: &AccountContext) -> Prov
     let id = ProviderId::Antigravity;
 
     // 1. Try local cache (from active session statusline or recent CLI execution)
-    if let Some(cached) = try_fetch_from_cache(Path::new(LIVE_QUOTA_CACHE_PATH)) {
+    if let Some(cached) = try_fetch_from_cache(&live_quota_cache_path()) {
         return cached;
     }
 
@@ -145,26 +151,18 @@ fn try_fetch_from_cache(path: &Path) -> Option<ProviderResult> {
 }
 
 fn find_agy_binary() -> Option<PathBuf> {
-    if let Some(p) = find_home_file(".local/bin/agy") {
-        return Some(p);
-    }
-    if let Some(p) = find_home_file(".gemini/antigravity-cli/bin/agy") {
-        return Some(p);
-    }
-    for dir in ["/usr/local/bin/agy", "/usr/bin/agy"] {
-        let p = PathBuf::from(dir);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    Some(PathBuf::from("agy"))
+    Some(super::antigravity_account::agy_program())
 }
 
 async fn try_fetch_via_cli(timeout: Duration) -> Option<ProviderResult> {
     let agy_bin = find_agy_binary()?;
 
     tokio::task::spawn_blocking(move || {
-        let stdout = run_agy_usage(&agy_bin, timeout, None)?;
+        let stdout = super::antigravity_account::with_default_credential(|| {
+            run_agy_usage(&agy_bin, timeout, None)
+        })
+        .ok()
+        .flatten()?;
 
         let body: Value = serde_json::from_slice(&stdout).ok()?;
         let parsed = parse_quota_summary(
@@ -174,7 +172,7 @@ async fn try_fetch_via_cli(timeout: Duration) -> Option<ProviderResult> {
         );
 
         if parsed.status == ProviderStatus::Available {
-            let _ = std::fs::write(LIVE_QUOTA_CACHE_PATH, &stdout);
+            let _ = std::fs::write(live_quota_cache_path(), &stdout);
             Some(parsed)
         } else {
             None
@@ -189,89 +187,112 @@ async fn try_fetch_via_cli(timeout: Duration) -> Option<ProviderResult> {
 /// bound whenever agy cannot log in.
 const AGY_NESTED_ENV: &str = "AGY_STATUSLINE_NESTED";
 
-/// Process groups of the agy probes that are still running. A probe kills its
-/// group when it ends, but remaining itself can be stopped first (the GNOME
-/// extension cancels a refresh, Ctrl+C); `kill_running_probes` covers that.
-static RUNNING_PROBES: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+#[cfg(unix)]
+type ProbeId = libc::pid_t;
+#[cfg(windows)]
+type ProbeId = u32;
 
-/// Kills the process group of every agy probe still running. Called before
-/// remaining exits on a signal, which skips the probes' own cleanup.
+/// Process groups (Unix) or PIDs (Windows) of the agy probes that are still running.
+static RUNNING_PROBES: Mutex<Vec<ProbeId>> = Mutex::new(Vec::new());
+
+/// Kills every agy probe still running. Called before remaining exits on a signal.
 pub fn kill_running_probes() {
     let groups = match RUNNING_PROBES.lock() {
         Ok(groups) => groups.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     };
-    for pgid in groups {
-        kill_group(pgid);
+    for id in groups {
+        kill_group(id);
     }
+    #[cfg(windows)]
+    crate::platform::wincred::restore_backup_if_needed();
 }
 
-fn kill_group(pgid: libc::pid_t) {
+#[cfg(unix)]
+fn kill_group(pgid: ProbeId) {
     // SAFETY: kill(2) with a negative pid only signals that process group.
     unsafe {
         libc::kill(-pgid, libc::SIGKILL);
     }
 }
 
-/// A running probe's process group: registered while it lives, killed and
-/// unregistered when dropped, also on early returns and panics.
-struct ProbeGroup(libc::pid_t);
+#[cfg(windows)]
+fn kill_group(pid: ProbeId) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// A running probe handle: registered while it lives, killed and unregistered when dropped.
+struct ProbeGroup(ProbeId);
 
 impl ProbeGroup {
-    fn register(pgid: libc::pid_t) -> Self {
+    fn register(id: ProbeId) -> Self {
         if let Ok(mut groups) = RUNNING_PROBES.lock() {
-            groups.push(pgid);
+            groups.push(id);
         }
-        ProbeGroup(pgid)
+        ProbeGroup(id)
     }
 }
 
 impl Drop for ProbeGroup {
     fn drop(&mut self) {
-        // agy leaves helpers in its group that would otherwise keep running
-        // (and keep the stdout pipe open).
         kill_group(self.0);
         if let Ok(mut groups) = RUNNING_PROBES.lock() {
-            groups.retain(|&pgid| pgid != self.0);
+            groups.retain(|&id| id != self.0);
         }
     }
 }
 
-/// Runs `agy --print /usage` as a background probe and returns its stdout on
-/// success. A logged-out agy opens a login page and waits for it, so the probe
-/// gets a PATH whose `xdg-open` does nothing, and its whole process group is
-/// killed once the probe is done or `timeout` passes. agy also gets SIGKILL if
-/// remaining dies without cleaning up (SIGKILL from a watchdog): offline it
-/// would otherwise wait for its login page forever.
+/// Runs `agy --print /usage` as a background probe and returns its stdout on success.
 fn run_agy_usage(
     agy_bin: &Path,
     timeout: Duration,
     account: Option<(&str, &Path)>,
 ) -> Option<Vec<u8>> {
-    let parent = std::process::id() as libc::pid_t;
     let mut command = Command::new(agy_bin);
+    #[cfg(windows)]
+    command.args(["usage", "--json"]);
+    #[cfg(not(windows))]
+    command.args(["--output-format", "json", "--print", "/usage"]);
     command
-        .args(["--output-format", "json", "--print", "/usage"])
         .env(AGY_NESTED_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
-    // SAFETY: the closure runs between fork and exec and only makes
-    // async-signal-safe calls. The death signal follows the spawning thread,
-    // which stays in this function until agy is reaped.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // remaining died before prctl took effect.
-            if libc::getppid() != parent {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
+
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let parent = std::process::id() as libc::pid_t;
+            // SAFETY: async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
     if let Some((name, home)) = account {
         super::antigravity_account::apply_env(&mut command, name, home);
         command.current_dir(home);
@@ -281,7 +302,7 @@ fn run_agy_usage(
     }
 
     let mut child = command.spawn().ok()?;
-    let group = ProbeGroup::register(child.id() as libc::pid_t);
+    let group = ProbeGroup::register(child.id() as ProbeId);
     let Some(mut pipe) = child.stdout.take() else {
         drop(group);
         let _ = child.wait();
@@ -309,8 +330,8 @@ fn run_agy_usage(
     status.filter(|status| status.success()).map(|_| stdout)
 }
 
-/// PATH with a directory in front whose `xdg-open` exits without opening
-/// anything.
+/// PATH with a directory in front whose `xdg-open` exits without opening anything (Unix).
+#[cfg(unix)]
 fn path_without_browser() -> Option<String> {
     const SCRIPT: &str =
         "#!/bin/sh\n# remaining: a background quota probe must not open a browser.\nexit 1\n";
@@ -333,10 +354,15 @@ fn path_without_browser() -> Option<String> {
     Some(format!("{}:{}", dir.display(), inherited))
 }
 
+#[cfg(not(unix))]
+fn path_without_browser() -> Option<String> {
+    None
+}
+
 /// Statusline cache of a named account: the launcher exports the account
 /// name, and the shared statusline script keys its cache by it.
 fn account_cache_path(name: &str) -> PathBuf {
-    PathBuf::from(format!("/tmp/agy_live_quota-{}.json", name))
+    std::env::temp_dir().join(format!("agy_live_quota-{}.json", name))
 }
 
 async fn fetch_account_home(
@@ -361,11 +387,15 @@ async fn fetch_account_home(
         let probe_name = name.clone();
         let probe_home = home.clone();
         result = tokio::task::spawn_blocking(move || {
-            let stdout = run_agy_usage(
-                &agy::agy_program(),
-                timeout,
-                Some((&probe_name, &probe_home)),
-            )?;
+            let stdout = agy::with_account_credential(&probe_home, || {
+                run_agy_usage(
+                    &agy::agy_program(),
+                    timeout,
+                    Some((&probe_name, &probe_home)),
+                )
+            })
+            .ok()
+            .flatten()?;
             let body: Value = serde_json::from_slice(&stdout).ok()?;
             let parsed = parse_quota_summary(&body, None, String::new());
             (parsed.status == ProviderStatus::Available).then(|| {
@@ -468,8 +498,9 @@ fn discover_language_server_urls(account: &AccountContext) -> Vec<String> {
             }
         }
 
-        // Check ~/.config/Antigravity/logs/*/ls-main.log
-        if let Some(ide_logs) = find_home_file(".config/Antigravity/logs") {
+        // Check ~/.config/Antigravity/logs (Linux), %APPDATA%/Antigravity/logs (Windows),
+        // or ~/Library/Application Support/Antigravity/logs (macOS)
+        if let Some(ide_logs) = crate::platform::paths::app_config_file("Antigravity/logs") {
             if let Ok(entries) = std::fs::read_dir(ide_logs) {
                 let mut session_dirs: Vec<PathBuf> = entries
                     .filter_map(|e| e.ok().map(|e| e.path()))
@@ -1074,6 +1105,7 @@ pub(crate) mod tests {
         assert_eq!(result.windows.len(), 3);
     }
 
+    #[cfg(unix)]
     #[test]
     fn kill_running_probes_kills_registered_groups() {
         let mut child = Command::new("sh")

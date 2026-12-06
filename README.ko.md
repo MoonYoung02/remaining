@@ -11,6 +11,7 @@ AI 서비스의 남은 사용량을 터미널과 GNOME 상단 바에서 확인�
 - 터미널 요약 화면
 - 스크립트와 다른 프로그램에서 사용할 수 있는 JSON
 - Ubuntu GNOME 상단 바의 팝업
+- Windows 시스템 트레이 & macOS 메뉴바 데스크톱 앱 (`desktop/app`)
 
 ## 지원 서비스
 
@@ -94,6 +95,21 @@ Ubuntu 24.04와 GNOME Shell 46에서 사용할 수 있습니다. CLI를 먼저 �
 ```
 
 확장 설정까지 지우려면 `--purge-settings`를 추가합니다. 이 명령은 CLI를 삭제하지 않습니다.
+
+### Windows / macOS 데스크톱 앱
+
+Tauri v2 기반의 통합 트레이·메뉴바 앱이 `desktop/app`에 포함되어 있습니다.
+
+- **3가지 표시 옵션 (설정에서 개별 토글)**: 트레이 이중 원형 링 게이지 아이콘, 호버 요약 툴팁 + Flyout 팝업, 바탕화면 상시 표시 미니 플로팅 위젯 *(macOS는 메뉴바 인라인 텍스트 옵션 추가 지원)*.
+- **멀티 계정 & 커스터마이징**: 설정 → `Accounts`에서 **`+ Add Claude` / `+ Add Antigravity`** 원클릭 계정 추가, 카드별 사용자 지정 별칭 편집(`✎`), 트레이 대표 계정 고정(Pin), 로그인 시 자동 실행을 지원합니다.
+- **Windows Antigravity 멀티 계정**: Windows 자격 증명 관리자(`gemini:antigravity`)를 DPAPI 암호화 저장소와 안전하게 백업·스왑하여 여러 Google 계정의 사용량을 동시에 조회할 수 있습니다(WinGet `agy.exe` 경로 자동 탐색 지원).
+
+```sh
+cargo install --locked --path .
+cd desktop/app
+npm install
+npm run tauri build
+```
 
 <p align="center">
   <img src="docs/media/remaining-gnome-demo.gif" alt="Remaining GNOME 시연 화면" width="440">

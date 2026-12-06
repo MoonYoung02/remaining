@@ -6,9 +6,6 @@ use crate::engine::snapshot::{
 };
 use crate::utils::network_error_message;
 use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -345,35 +342,7 @@ fn codex_auth_needs_refresh(auth: &serde_json::Value) -> bool {
 }
 
 fn write_private_json(path: &std::path::Path, value: &serde_json::Value) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Codex auth.json has no parent directory".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("Could not create Codex directory: {}", error))?;
-    let temporary = parent.join(format!(
-        ".auth.json.remaining-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|error| format!("Could not stage Codex auth.json: {}", error))?;
-        let bytes = serde_json::to_vec_pretty(value)
-            .map_err(|error| format!("Could not encode Codex auth.json: {}", error))?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| format!("Could not write Codex auth.json: {}", error))?;
-        std::fs::rename(&temporary, path)
-            .map_err(|error| format!("Could not replace Codex auth.json: {}", error))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
+    crate::platform::fs::write_private_json_atomic(path, value)
 }
 
 fn codex_window_from_snapshot(

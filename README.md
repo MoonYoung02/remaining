@@ -11,7 +11,8 @@ AI quota usage from the terminal and the GNOME top bar.
 
 - a terminal summary;
 - JSON for scripts and desktop integrations;
-- an optional GNOME Shell panel popup.
+- an optional GNOME Shell panel popup (Ubuntu);
+- a cross-platform Windows system tray & macOS menu bar app (`desktop/app`).
 
 ## Providers
 
@@ -97,6 +98,21 @@ Log out and back in after installation or an upgrade so GNOME loads the new exte
 ```
 
 The CLI is not removed. Add `--purge-settings` to remove saved GNOME settings as well.
+
+### Windows & macOS Desktop App
+
+A Tauri v2 tray / menu bar indicator is included under `desktop/app`:
+
+- **Display options (all configurable in Settings)**: live dual-ring tray gauge icon, hover summary tooltip, always-on-top compact floating widget, and inline menu bar text on macOS.
+- **Multi-account & customization**: one-click **+ Add Claude / + Add Antigravity** under Settings → Accounts, inline card label renaming (`✎`), per-account pin to tray, and launch at login.
+- **Windows Antigravity multi-account**: on Windows, `remaining` temporarily backs up and swaps the active Windows Credential Manager entry (`gemini:antigravity`) using DPAPI-encrypted storage so multiple `agy` logins can be added and queried safely.
+
+```sh
+cargo install --locked --path .
+cd desktop/app
+npm install
+npm run tauri build
+```
 
 ## GNOME
 

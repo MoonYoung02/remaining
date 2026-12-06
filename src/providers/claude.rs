@@ -7,9 +7,6 @@ use crate::engine::snapshot::{
 use crate::utils::network_error_message;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 // `cedar_ember=1` asks for the limit-reset grants block. The server only fills
@@ -488,12 +485,7 @@ impl RefreshLock {
         let path = credentials.with_file_name(".credentials.json.remaining-lock");
         let deadline = std::time::Instant::now() + REFRESH_LOCK_WAIT;
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
+            match crate::platform::fs::open_private_new_file(&path) {
                 Ok(_) => return Some(Self(path)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let stale = std::fs::metadata(&path)
@@ -653,35 +645,7 @@ fn refresh_error_code(body: &str) -> Option<&'static str> {
 }
 
 fn write_private_json(path: &Path, value: &Value) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Claude credentials file has no parent directory".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("Could not create Claude credentials directory: {}", error))?;
-    let temporary = parent.join(format!(
-        ".credentials.json.remaining-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|error| format!("Could not stage Claude credentials file: {}", error))?;
-        let bytes = serde_json::to_vec_pretty(value)
-            .map_err(|error| format!("Could not encode Claude credentials file: {}", error))?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| format!("Could not write Claude credentials file: {}", error))?;
-        std::fs::rename(&temporary, path)
-            .map_err(|error| format!("Could not replace Claude credentials file: {}", error))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
+    crate::platform::fs::write_private_json_atomic(path, value)
 }
 
 fn parse_usage_response(

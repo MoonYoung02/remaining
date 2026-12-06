@@ -1,7 +1,5 @@
 use super::snapshot::ProviderId;
 use serde_json::{Map, Value};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// One configured account for a provider kind.
@@ -247,31 +245,7 @@ pub fn read_config_for_edit() -> Result<(PathBuf, Value), String> {
 }
 
 pub fn write_config(path: &Path, config: &Value) -> Result<(), String> {
-    let parent = path.parent().ok_or("Config path has no parent directory")?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("Could not create {}: {}", parent.display(), error))?;
-    let temporary = parent.join(format!(".config.json.remaining-{}", std::process::id()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|error| format!("Could not stage config: {}", error))?;
-        let mut bytes = serde_json::to_vec_pretty(config)
-            .map_err(|error| format!("Could not encode config: {}", error))?;
-        bytes.push(b'\n');
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| format!("Could not write config: {}", error))?;
-        std::fs::rename(&temporary, path)
-            .map_err(|error| format!("Could not replace {}: {}", path.display(), error))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    crate::platform::fs::write_private_json_atomic(path, config)
 }
 
 /// Config key already used for this provider kind (any alias), if any.

@@ -12,7 +12,6 @@ use crate::providers::antigravity_account as agy;
 use crate::providers::claude::{self, CredentialSource};
 use clap::Subcommand;
 use serde_json::{Value, json};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -453,10 +452,7 @@ fn add_agy(name: Option<String>) -> Result<(), String> {
                 continue;
             };
             if agy::signed_in_email(&home).as_deref() == Some(email.as_str()) {
-                let token = home.join(agy::TOKEN_FILE);
-                std::fs::rename(pending.join(agy::TOKEN_FILE), &token).map_err(|error| {
-                    discard(format!("could not update {}: {}", token.display(), error))
-                })?;
+                agy::move_token(&pending, &home).map_err(discard)?;
                 let _ = agy::remove_home(&pending);
                 println!(
                     "{} is already configured as '{}'; its login was renewed.",
@@ -773,10 +769,7 @@ fn unique_name(base: &str, taken: &[String]) -> String {
 }
 
 fn create_private_dir(path: &Path) -> Result<(), String> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
+    crate::platform::fs::create_private_dir(path)
         .map_err(|error| format!("could not create {}: {}", path.display(), error))
 }
 
@@ -790,13 +783,18 @@ fn share_claude_config(home: &Path) {
         let target = main.join(item);
         let link = home.join(item);
         if target.exists() && std::fs::symlink_metadata(&link).is_err() {
-            let _ = std::os::unix::fs::symlink(&target, &link);
+            let _ = crate::platform::fs::symlink_any(&target, &link);
         }
     }
 }
 
 fn launcher_path(name: &str) -> Option<PathBuf> {
-    crate::utils::home_dir().map(|home| home.join(".local/bin").join(format!("claude-{}", name)))
+    let filename = if cfg!(windows) {
+        format!("claude-{}.cmd", name)
+    } else {
+        format!("claude-{}", name)
+    };
+    crate::utils::home_dir().map(|home| home.join(".local/bin").join(filename))
 }
 
 /// `~/.local/bin/claude-<name>`: Claude Code signed in as this account.
@@ -808,15 +806,23 @@ fn install_launcher(name: &str, home: &Path) -> Result<Option<PathBuf>, String> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let script = format!(
-        "#!/bin/sh\n{} (claude account '{}')\nexport CLAUDE_CONFIG_DIR='{}'\nexec claude \"$@\"\n",
-        LAUNCHER_MARKER,
-        name,
-        home.display()
-    );
+    let script = if cfg!(windows) {
+        format!(
+            "@echo off\r\nrem {} (claude account '{}')\r\nset \"CLAUDE_CONFIG_DIR={}\"\r\nclaude %*\r\n",
+            LAUNCHER_MARKER,
+            name,
+            home.display()
+        )
+    } else {
+        format!(
+            "#!/bin/sh\n{} (claude account '{}')\nexport CLAUDE_CONFIG_DIR='{}'\nexec claude \"$@\"\n",
+            LAUNCHER_MARKER,
+            name,
+            home.display()
+        )
+    };
     std::fs::write(&path, script).map_err(|error| error.to_string())?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .map_err(|error| error.to_string())?;
+    crate::platform::fs::set_file_mode(&path, 0o755).map_err(|error| error.to_string())?;
     Ok(Some(path))
 }
 

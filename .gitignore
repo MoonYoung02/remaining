@@ -2,3 +2,8 @@
 /designs/*
 !/designs/remaining-gnome-v2-overview.png
 **/schemas/gschemas.compiled
+/desktop/app/node_modules
+/desktop/app/dist
+/desktop/app/.vite
+/desktop/app/src-tauri/target
+/desktop/app/src-tauri/gen

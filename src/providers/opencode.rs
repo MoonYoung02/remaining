@@ -4,16 +4,12 @@ use crate::engine::snapshot::{
     FetchSource, ProviderId, ProviderResult, ProviderStatus, QuotaUnit, QuotaWindow, UsageMetric,
     WindowType,
 };
+use crate::platform::cookies::{decrypt_chrome_cookie, query_firefox_cookies};
 use crate::utils::{home_dir, network_error_message, read_home_file};
-use aes::cipher::{BlockDecryptMut, KeyIvInit};
 use chrono::{Datelike, TimeZone};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-
-type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
 const OPENCODE_NAME: &str = "OpenCode Go";
 const OPENCODE_GO_PLAN: &str = "Go plan";
@@ -506,172 +502,33 @@ fn normalize_cookie_header(raw: &str, default_name: &str) -> String {
     }
 }
 
-fn decrypt_chrome_cookie() -> Option<String> {
-    let home = home_dir()?;
-    let cookie_db = home.join(".config/google-chrome/Default/Cookies");
-    if !cookie_db.exists() {
-        return None;
-    }
-
-    let temporary = copy_cookie_database(&cookie_db)?;
-
-    let conn = rusqlite::Connection::open_with_flags(
-        &temporary.0,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
-
-    let encrypted: Vec<u8> = conn
-        .query_row(
-            "SELECT encrypted_value FROM cookies WHERE host_key IN ('opencode.ai', '.opencode.ai') AND name='auth' ORDER BY expires_utc DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .ok()?;
-
-    if encrypted.len() < 4 {
-        return None;
-    }
-
-    let prefix = &encrypted[..3];
-    if prefix != b"v11" && prefix != b"v10" {
-        return None;
-    }
-
-    let ciphertext = &encrypted[3..];
-    let key = get_chrome_safe_storage_key()?;
-    let derived = derive_aes_key(&key);
-    let iv = [0x20u8; 16];
-    let decryptor = Aes128CbcDec::new_from_slices(&derived, &iv).ok()?;
-    let mut buf = ciphertext.to_vec();
-    let decrypted = decryptor.decrypt_padded_mut::<cbc::cipher::block_padding::Pkcs7>(&mut buf);
-
-    match decrypted {
-        Ok(plaintext) => String::from_utf8(plaintext.to_vec()).ok(),
-        Err(_) => None,
-    }
-}
-
 fn find_browser_cookie() -> Option<BrowserCookie> {
     find_firefox_cookie().or_else(|| {
-        decrypt_chrome_cookie().map(|cookie| BrowserCookie {
-            header: format!("auth={}", cookie),
-            source_label: "Chrome cookie (opencode.ai)".to_string(),
-        })
+        decrypt_chrome_cookie()
+            .ok()
+            .flatten()
+            .map(|cookie| BrowserCookie {
+                header: format!("auth={}", cookie),
+                source_label: "Chrome cookie (opencode.ai)".to_string(),
+            })
     })
 }
 
 fn find_firefox_cookie() -> Option<BrowserCookie> {
-    let home = home_dir()?;
-    let profiles_dirs = [
-        home.join(".mozilla/firefox"),
-        home.join("snap/firefox/common/.mozilla/firefox"),
-    ];
-
-    for profiles_dir in &profiles_dirs {
-        let Ok(entries) = std::fs::read_dir(profiles_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let cookies_db = entry.path().join("cookies.sqlite");
-            if !cookies_db.exists() {
-                continue;
-            }
-            let Some(temporary) = copy_cookie_database(&cookies_db) else {
-                continue;
-            };
-            let conn = rusqlite::Connection::open_with_flags(
-                &temporary.0,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .ok();
-            let Some(conn) = conn else {
-                continue;
-            };
-            let cookie: Result<String, _> = conn.query_row(
+    query_firefox_cookies(|conn| {
+        let cookie: String = conn
+            .query_row(
                 "SELECT value FROM moz_cookies WHERE host IN ('opencode.ai', '.opencode.ai') AND name='auth' ORDER BY expiry DESC LIMIT 1",
                 [],
                 |row| row.get(0),
-            );
-            if let Ok(cookie) = cookie {
-                let cookie = cookie.trim();
-                if !cookie.is_empty() {
-                    return Some(BrowserCookie {
-                        header: format!("auth={}", cookie),
-                        source_label: format!(
-                            "Firefox cookie ({})",
-                            entry.file_name().to_string_lossy()
-                        ),
-                    });
-                }
-            }
-        }
-    }
-
-    None
-}
-
-struct TemporaryCookieDatabase(PathBuf);
-
-impl Drop for TemporaryCookieDatabase {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn copy_cookie_database(source: &Path) -> Option<TemporaryCookieDatabase> {
-    let mut input = File::open(source).ok()?;
-    for attempt in 0..16u32 {
-        let filename = format!(
-            "remaining-chrome-cookies-{}-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
-            attempt
-        );
-        let path = std::env::temp_dir().join(filename);
-        let output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path);
-        let Ok(mut output) = output else {
-            continue;
-        };
-        if std::io::copy(&mut input, &mut output).is_ok() {
-            return Some(TemporaryCookieDatabase(path));
-        }
-        let _ = std::fs::remove_file(path);
-        return None;
-    }
-    None
-}
-
-fn get_chrome_safe_storage_key() -> Option<Vec<u8>> {
-    let output = std::process::Command::new("secret-tool")
-        .args(["lookup", "application", "chrome"])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let key = String::from_utf8_lossy(&output.stdout);
-    let trimmed = key.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    Some(trimmed.as_bytes().to_vec())
-}
-
-fn derive_aes_key(password: &[u8]) -> [u8; 16] {
-    use hmac::Hmac;
-    use pbkdf2::pbkdf2;
-
-    let mut key = [0u8; 16];
-    let _ = pbkdf2::<Hmac<sha1::Sha1>>(password, b"saltysalt", 1, &mut key);
-    key
+            )
+            .ok()?;
+        let cookie = cookie.trim();
+        (!cookie.is_empty()).then(|| BrowserCookie {
+            header: format!("auth={}", cookie),
+            source_label: "Firefox cookie (opencode.ai)".to_string(),
+        })
+    })
 }
 
 fn local_database_result(id: ProviderId) -> Option<ProviderResult> {
