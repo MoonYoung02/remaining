@@ -231,13 +231,12 @@ fn get_unix_chrome_safe_storage_key() -> Option<(Vec<u8>, u32)> {
     if let Ok(output) = std::process::Command::new("secret-tool")
         .args(["lookup", "application", "chrome"])
         .output()
+        && output.status.success()
     {
-        if output.status.success() {
-            let key = String::from_utf8_lossy(&output.stdout);
-            let trimmed = key.trim();
-            if !trimmed.is_empty() {
-                return Some((trimmed.as_bytes().to_vec(), 1));
-            }
+        let key = String::from_utf8_lossy(&output.stdout);
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed.as_bytes().to_vec(), 1));
         }
     }
     Some((b"peanuts".to_vec(), 1))
