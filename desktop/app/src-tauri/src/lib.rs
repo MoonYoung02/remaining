@@ -336,7 +336,12 @@ async fn refresh_snapshots(app: &AppHandle, state: &AppState) -> DesktopStatePay
 
     let specs = settings.enabled_providers.clone();
     let provider_ids = registry::provider_ids_from_specs(&specs);
-    let options = FetchOptions::new(15, settings.allow_browser_cookies, settings.allow_custom_endpoints);
+    let options = FetchOptions::new(
+        15,
+        settings.allow_browser_cookies,
+        settings.allow_custom_endpoints,
+    )
+    .with_refresh_ambient_tokens(settings.auto_refresh_claude);
     let results = remaining::engine::fetch_all(&provider_ids, &options).await;
     let json_val = results_json(&results);
     let providers = json_val.as_array().cloned().unwrap_or_default();
@@ -409,7 +414,8 @@ async fn update_settings(
 
     let needs_refetch = prev.enabled_providers != new_settings.enabled_providers
         || prev.allow_browser_cookies != new_settings.allow_browser_cookies
-        || prev.allow_custom_endpoints != new_settings.allow_custom_endpoints;
+        || prev.allow_custom_endpoints != new_settings.allow_custom_endpoints
+        || prev.auto_refresh_claude != new_settings.auto_refresh_claude;
 
     if needs_refetch {
         Ok(refresh_snapshots(&app, &state).await)

@@ -12,6 +12,7 @@ pub struct FetchOptions {
     pub timeout: Arc<Duration>,
     pub allow_browser_cookies: bool,
     pub allow_custom_endpoints: bool,
+    pub refresh_ambient_tokens: bool,
 }
 
 impl FetchOptions {
@@ -24,7 +25,13 @@ impl FetchOptions {
             timeout: Arc::new(Duration::from_secs(timeout_secs)),
             allow_browser_cookies,
             allow_custom_endpoints,
+            refresh_ambient_tokens: false,
         }
+    }
+
+    pub fn with_refresh_ambient_tokens(mut self, enabled: bool) -> Self {
+        self.refresh_ambient_tokens = enabled;
+        self
     }
 }
 

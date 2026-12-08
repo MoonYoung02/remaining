@@ -60,6 +60,7 @@ export interface DesktopSettings {
   widget_position: [number, number] | null;
   allow_browser_cookies: boolean;
   allow_custom_endpoints: boolean;
+  auto_refresh_claude: boolean;
   launch_at_login: boolean;
   refresh_interval_secs: number;
   custom_labels: Record<string, string>;

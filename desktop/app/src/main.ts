@@ -472,6 +472,7 @@ function renderSettingsView(state: DesktopStatePayload): string {
   ].join('');
 
   const accessRows = [
+    renderSwitchRow('auto_refresh_claude', 'Keep Claude signed in', 'Auto-refresh expired ~/.claude OAuth tokens across reboots', s.auto_refresh_claude),
     renderSwitchRow('allow_browser_cookies', 'Browser cookies', 'Read supported cookies from local browser profiles', s.allow_browser_cookies),
     renderSwitchRow('allow_custom_endpoints', 'Custom endpoints', 'Allow credentials on non-official HTTPS endpoints', s.allow_custom_endpoints),
     renderSwitchRow('launch_at_login', 'Launch at login', 'Start Remaining automatically when signing in', s.launch_at_login),

@@ -73,7 +73,7 @@ impl CredentialSource {
                 account_name: account.name.clone(),
             };
         }
-        Self::ambient(account.name.clone())
+        Self::ambient(account.name.clone(), explicit_refresh)
     }
 
     /// Claude Code's current login: `$CLAUDE_CONFIG_DIR` or `~/.claude`.
@@ -82,21 +82,21 @@ impl CredentialSource {
     /// session started for a named account, which is checked on its own; the
     /// default login then stays `~/.claude` instead of turning into a twin of
     /// that account and dropping `~/.claude` from the results.
-    fn ambient(account_name: Option<String>) -> Self {
+    fn ambient(account_name: Option<String>, explicit_refresh: bool) -> Self {
         let home = crate::utils::home_dir().unwrap_or_default();
         match ambient_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR")) {
             Some(dir) => Self {
                 credentials: dir.join(".credentials.json"),
                 metadata: Some(dir.join(".claude.json")),
                 label: accounts::collapse_home(&dir),
-                owned: false,
+                owned: explicit_refresh,
                 account_name,
             },
             None => Self {
                 credentials: home.join(".claude/.credentials.json"),
                 metadata: Some(home.join(".claude.json")),
                 label: "~/.claude/.credentials.json".to_string(),
-                owned: false,
+                owned: explicit_refresh,
                 account_name,
             },
         }
@@ -227,7 +227,8 @@ async fn fetch_usage(
         Err(message) => return (auth_result(id, message, None, None), None),
     };
 
-    if credentials.is_expiring() && source.owned {
+    let can_refresh = source.owned || options.refresh_ambient_tokens;
+    if credentials.is_expiring() && can_refresh {
         match refresh_claude_credentials(
             client,
             &credentials,
@@ -258,7 +259,7 @@ async fn fetch_usage(
         .expires_at_epoch
         .is_some_and(|expires| expires <= chrono::Utc::now().timestamp())
     {
-        let message = if source.owned {
+        let message = if can_refresh {
             format!(
                 "Claude login token could not be refreshed. {}",
                 source.relogin_hint()
@@ -1105,6 +1106,12 @@ mod tests {
             settings: serde_json::json!({"config_dir": "/opt/somewhere/claude", "refresh": true}),
         };
         assert!(CredentialSource::resolve(&opted_in).owned);
+
+        let ambient_opted_in = AccountContext {
+            name: None,
+            settings: serde_json::json!({"refresh": true}),
+        };
+        assert!(CredentialSource::resolve(&ambient_opted_in).owned);
     }
 
     #[test]
