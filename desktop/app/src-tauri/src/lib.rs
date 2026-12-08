@@ -452,6 +452,91 @@ async fn hide_main_flyout(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccountLabelPlan {
+    account_name: Option<String>,
+    custom_label: Option<String>,
+}
+
+fn is_valid_account_slug(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && !name.starts_with(['-', '.'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn slugify_account_name(text: &str) -> Option<String> {
+    let mut slug = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if c == '_' {
+            slug.push('_');
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let trimmed: String = slug
+        .trim_end_matches('-')
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string();
+    if is_valid_account_slug(&trimmed) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn unique_account_slug(base: &str, existing: &[String]) -> String {
+    if !existing.iter().any(|name| name == base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{}-{}", base, n))
+        .find(|candidate| !existing.iter().any(|name| name == candidate))
+        .unwrap()
+}
+
+fn plan_account_label(raw: Option<&str>, existing_names: &[String]) -> AccountLabelPlan {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return AccountLabelPlan {
+            account_name: None,
+            custom_label: None,
+        };
+    };
+
+    let lowered = trimmed.to_ascii_lowercase();
+    if is_valid_account_slug(&lowered) {
+        return AccountLabelPlan {
+            account_name: Some(lowered),
+            custom_label: None,
+        };
+    }
+
+    let display_label: String = trimmed.chars().take(32).collect();
+    let account_name =
+        slugify_account_name(trimmed).map(|base| unique_account_slug(&base, existing_names));
+    AccountLabelPlan {
+        account_name,
+        custom_label: Some(display_label),
+    }
+}
+
+fn configured_account_names(id: ProviderId) -> Vec<String> {
+    let Ok((_, config)) = accounts::read_config_for_edit() else {
+        return Vec::new();
+    };
+    accounts::configured_accounts(&config, id)
+        .into_iter()
+        .filter_map(|account| account.name)
+        .collect()
+}
+
 #[tauri::command]
 async fn add_account(
     app: AppHandle,
@@ -460,28 +545,22 @@ async fn add_account(
     name: Option<String>,
 ) -> Result<DesktopStatePayload, String> {
     let provider_norm = provider.trim().to_ascii_lowercase();
-    if provider_norm != "claude" && provider_norm != "antigravity" {
-        return Err("Only 'claude' and 'antigravity' support multi-account login".to_string());
-    }
-    let clean_name = name
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(ref n) = clean_name {
-        let valid = !n.is_empty()
-            && !n.starts_with('-')
-            && n.chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-        if !valid {
+    let provider_id = match provider_norm.as_str() {
+        "claude" => ProviderId::Claude,
+        "antigravity" => ProviderId::Antigravity,
+        _ => {
             return Err(
-                "Account name must use lowercase letters, digits, '-' or '_' (e.g. work)"
-                    .to_string(),
+                "Only 'claude' and 'antigravity' support multi-account login".to_string(),
             );
         }
-    }
+    };
+
+    let before_names = configured_account_names(provider_id);
+    let label_plan = plan_account_label(name.as_deref(), &before_names);
 
     let provider_for_task = provider_norm.clone();
-    let name_for_task = clean_name.clone();
-    let exit_code = tokio::task::spawn_blocking(move || -> Result<i32, String> {
+    let name_for_task = label_plan.account_name.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         #[cfg(windows)]
         if let Some(cli_bin) = find_remaining_cli() {
             use std::os::windows::process::CommandExt;
@@ -495,34 +574,47 @@ async fn add_account(
             let status = cmd
                 .status()
                 .map_err(|error| format!("Could not launch login window: {}", error))?;
-            return Ok(status.code().unwrap_or(1));
+            if status.success() {
+                return Ok(());
+            }
+            return Err(format!(
+                "Account login did not complete (exit code {}). Make sure the {} CLI is installed.",
+                status.code().unwrap_or(1),
+                if provider_for_task == "antigravity" {
+                    "agy"
+                } else {
+                    "claude"
+                }
+            ));
         }
 
-        Ok(account_cmd::run(AccountAction::Add {
+        account_cmd::run_result(AccountAction::Add {
             provider: provider_for_task,
             name: name_for_task,
             login_args: Vec::new(),
-        }))
+        })
     })
     .await
     .map_err(|error| format!("Account login task failed: {}", error))??;
 
-    if exit_code != 0 {
-        return Err(format!(
-            "Account login did not complete (exit code {}). Make sure the {} CLI is installed.",
-            exit_code,
-            if provider_norm == "antigravity" {
-                "agy"
-            } else {
-                "claude"
-            }
-        ));
-    }
+    let added_name = configured_account_names(provider_id)
+        .into_iter()
+        .find(|n| !before_names.contains(n));
 
     {
         let mut settings = state.settings.write().await;
+        let mut changed = false;
         if !settings.enabled_providers.contains(&provider_norm) {
-            settings.enabled_providers.push(provider_norm);
+            settings.enabled_providers.push(provider_norm.clone());
+            changed = true;
+        }
+        if let (Some(added), Some(label)) = (added_name, label_plan.custom_label) {
+            settings
+                .custom_labels
+                .insert(format!("{}:{}", provider_norm, added), label);
+            changed = true;
+        }
+        if changed {
             settings.normalize();
             let _ = save_settings(&settings);
         }
@@ -538,20 +630,26 @@ async fn remove_account(
     provider: String,
     name: String,
 ) -> Result<DesktopStatePayload, String> {
-    let provider_for_task = provider.trim().to_ascii_lowercase();
-    let name_for_task = name.trim().to_string();
-    let exit_code = tokio::task::spawn_blocking(move || {
-        account_cmd::run(AccountAction::Remove {
+    let provider_norm = provider.trim().to_ascii_lowercase();
+    let name_clean = name.trim().to_string();
+    let provider_for_task = provider_norm.clone();
+    let name_for_task = name_clean.clone();
+    tokio::task::spawn_blocking(move || {
+        account_cmd::run_result(AccountAction::Remove {
             provider: provider_for_task,
             name: name_for_task,
             keep_files: false,
         })
     })
     .await
-    .map_err(|error| format!("Remove account task failed: {}", error))?;
+    .map_err(|error| format!("Remove account task failed: {}", error))??;
 
-    if exit_code != 0 {
-        return Err(format!("Could not remove account '{}'", name));
+    {
+        let mut settings = state.settings.write().await;
+        let key = format!("{}:{}", provider_norm, name_clean);
+        if settings.custom_labels.remove(&key).is_some() {
+            let _ = save_settings(&settings);
+        }
     }
 
     Ok(refresh_snapshots(&app, &state).await)
@@ -672,4 +770,102 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running remaining desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_blank_label_leaves_name_and_label_empty() {
+        assert_eq!(
+            plan_account_label(None, &[]),
+            AccountLabelPlan {
+                account_name: None,
+                custom_label: None,
+            }
+        );
+        assert_eq!(
+            plan_account_label(Some("   "), &[]),
+            AccountLabelPlan {
+                account_name: None,
+                custom_label: None,
+            }
+        );
+    }
+
+    #[test]
+    fn ascii_slug_and_uppercase_normalize_without_custom_label() {
+        assert_eq!(
+            plan_account_label(Some("work"), &[]),
+            AccountLabelPlan {
+                account_name: Some("work".to_string()),
+                custom_label: None,
+            }
+        );
+        assert_eq!(
+            plan_account_label(Some("Work_2"), &[]),
+            AccountLabelPlan {
+                account_name: Some("work_2".to_string()),
+                custom_label: None,
+            }
+        );
+    }
+
+    #[test]
+    fn freeform_and_non_ascii_labels_are_accepted() {
+        assert_eq!(
+            plan_account_label(Some("My Work"), &[]),
+            AccountLabelPlan {
+                account_name: Some("my-work".to_string()),
+                custom_label: Some("My Work".to_string()),
+            }
+        );
+        assert_eq!(
+            plan_account_label(Some("회사"), &[]),
+            AccountLabelPlan {
+                account_name: None,
+                custom_label: Some("회사".to_string()),
+            }
+        );
+        assert_eq!(
+            plan_account_label(Some("회사-2"), &[]),
+            AccountLabelPlan {
+                account_name: Some("2".to_string()),
+                custom_label: Some("회사-2".to_string()),
+            }
+        );
+        assert_eq!(
+            plan_account_label(Some("user@gmail.com"), &[]),
+            AccountLabelPlan {
+                account_name: Some("user-gmail-com".to_string()),
+                custom_label: Some("user@gmail.com".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn derived_slugs_avoid_collisions_and_path_traversal() {
+        let existing = vec!["work".to_string()];
+        assert_eq!(
+            plan_account_label(Some("회사 (work)"), &existing),
+            AccountLabelPlan {
+                account_name: Some("work-2".to_string()),
+                custom_label: Some("회사 (work)".to_string()),
+            }
+        );
+
+        let traversal = plan_account_label(Some("../etc/passwd"), &[]);
+        assert_eq!(traversal.account_name.as_deref(), Some("etc-passwd"));
+        assert!(is_valid_account_slug(
+            traversal.account_name.as_deref().unwrap()
+        ));
+
+        let long = "a ".repeat(40);
+        let long_plan = plan_account_label(Some(&long), &[]);
+        assert!(is_valid_account_slug(
+            long_plan.account_name.as_deref().unwrap()
+        ));
+        assert!(long_plan.custom_label.unwrap().chars().count() <= 32);
+    }
 }

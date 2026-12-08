@@ -26,8 +26,15 @@ let selectedProviderId = 'codex';
 let showSettings = false;
 let editingLabelKey: string | null = null;
 let accountBusy = false;
+let accountNameDraft = '';
 let accountMessage: { text: string; isError: boolean } | null = null;
+let pendingRender = false;
 const expandedSections = new Set<string>();
+
+function isEditingTextInput(): boolean {
+  const active = document.activeElement;
+  return active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+}
 
 function esc(value: unknown): string {
   return String(value ?? '')
@@ -482,17 +489,20 @@ function renderSettingsView(state: DesktopStatePayload): string {
     state.accounts.length === 0
       ? `<div class="account-empty">No extra accounts added yet. Default CLI logins are detected automatically.</div>`
       : state.accounts
-          .map(
-            (acct) => `
+          .map((acct) => {
+            const labelKey = `${acct.provider}:${acct.name}`;
+            const customLabel = s.custom_labels?.[labelKey]?.trim();
+            const displayTag = customLabel ? `${customLabel} (${acct.name})` : acct.name;
+            return `
           <div class="account-row">
             <span class="settings-copy">
-              <span class="settings-title">${esc(acct.provider === 'antigravity' ? 'Antigravity' : 'Claude')} · ${esc(acct.name)}</span>
+              <span class="settings-title">${esc(acct.provider === 'antigravity' ? 'Antigravity' : 'Claude')} · ${esc(displayTag)}</span>
               <span class="settings-sub">${esc(acct.detail)}</span>
             </span>
             <button class="account-remove-btn" data-remove-account="${esc(acct.provider)}:${esc(acct.name)}" ${accountBusy ? 'disabled' : ''}>Remove</button>
           </div>
-        `,
-          )
+        `;
+          })
           .join('');
 
   return `
@@ -504,7 +514,7 @@ function renderSettingsView(state: DesktopStatePayload): string {
       <div class="settings-list">
         ${accountRows}
         <div class="account-add-box">
-          <input id="account-name-input" class="account-input" type="text" placeholder="Account label (optional, e.g. work)" ${accountBusy ? 'disabled' : ''} />
+          <input id="account-name-input" class="account-input" type="text" maxlength="40" value="${esc(accountNameDraft)}" placeholder="Account label (optional, e.g. work)" ${accountBusy ? 'disabled' : ''} />
           <div class="account-add-actions">
             <button class="account-add-btn" data-add-account="claude" ${accountBusy ? 'disabled' : ''}>+ Add Claude</button>
             <button class="account-add-btn" data-add-account="antigravity" ${accountBusy ? 'disabled' : ''}>+ Add Antigravity</button>
@@ -725,17 +735,32 @@ function bindEvents(): void {
     });
   });
 
+  const accountInput = document.getElementById('account-name-input') as HTMLInputElement | null;
+  accountInput?.addEventListener('input', () => {
+    accountNameDraft = accountInput.value;
+  });
+  accountInput?.addEventListener('blur', (e) => {
+    if (pendingRender && !(e.relatedTarget instanceof HTMLButtonElement)) {
+      pendingRender = false;
+      render();
+    }
+  });
+
   document.querySelectorAll<HTMLElement>('[data-add-account]').forEach((el) => {
     el.addEventListener('click', async () => {
       const provider = el.dataset.addAccount;
       if (!provider || accountBusy) return;
       const input = document.getElementById('account-name-input') as HTMLInputElement | null;
-      const name = input?.value.trim() || null;
+      const rawValue = input ? input.value : accountNameDraft;
+      accountNameDraft = rawValue;
+      const name = rawValue.trim() || null;
       accountBusy = true;
+      pendingRender = false;
       accountMessage = { text: `Opening ${provider} login... complete sign-in in the window.`, isError: false };
       render();
       try {
         appState = await invoke<DesktopStatePayload>('add_account', { provider, name });
+        accountNameDraft = '';
         accountMessage = { text: `Added ${provider} account successfully.`, isError: false };
       } catch (err) {
         accountMessage = { text: String(err), isError: true };
@@ -773,6 +798,10 @@ async function init(): Promise<void> {
   render();
   await listen<DesktopStatePayload>('remaining:state', (event) => {
     appState = event.payload;
+    if (isEditingTextInput()) {
+      pendingRender = true;
+      return;
+    }
     render();
   });
 }

@@ -73,7 +73,17 @@ pub enum AccountAction {
 }
 
 pub fn run(action: AccountAction) -> i32 {
-    let result = match action {
+    match run_result(action) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("remaining: {}", message);
+            1
+        }
+    }
+}
+
+pub fn run_result(action: AccountAction) -> Result<(), String> {
+    match action {
         AccountAction::Add {
             provider,
             name,
@@ -111,13 +121,6 @@ pub fn run(action: AccountAction) -> i32 {
             name,
             keep_files,
         } => supported_provider(&provider).and_then(|id| remove(id, &name, keep_files)),
-    };
-    match result {
-        Ok(()) => 0,
-        Err(message) => {
-            eprintln!("remaining: {}", message);
-            1
-        }
     }
 }
 
@@ -678,13 +681,22 @@ fn run_claude_login(config_dir: &Path, login_args: &[String]) -> Result<(), Stri
 fn claude_program() -> PathBuf {
     let on_path = std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("claude").is_file()));
-    if !on_path && let Some(home) = crate::utils::home_dir() {
-        for candidate in [
-            ".local/bin/claude",
-            ".claude/local/claude",
-            ".npm-global/bin/claude",
-        ] {
-            let path = home.join(candidate);
+    if !on_path {
+        if let Some(home) = crate::utils::home_dir() {
+            for candidate in [
+                ".local/bin/claude",
+                ".claude/local/claude",
+                ".npm-global/bin/claude",
+            ] {
+                let path = home.join(candidate);
+                if path.is_file() {
+                    return path;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        for candidate in ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"] {
+            let path = PathBuf::from(candidate);
             if path.is_file() {
                 return path;
             }
