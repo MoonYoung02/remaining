@@ -144,9 +144,9 @@ pub struct LoginStatus {
 
 pub fn login_status(source: &CredentialSource) -> LoginStatus {
     let identity = source.metadata.as_deref().and_then(read_identity);
-    match std::fs::read_to_string(&source.credentials)
+    match read_credentials_content(source)
         .map_err(|_| "not signed in".to_string())
-        .and_then(|content| parse_credentials(&content, &source.label))
+        .and_then(|(content, label, _origin)| parse_credentials(&content, &label))
     {
         Ok(credentials) => LoginStatus {
             identity,
@@ -208,8 +208,8 @@ async fn fetch_usage(
     source: &CredentialSource,
 ) -> (ProviderResult, Option<String>) {
     let id = ProviderId::Claude;
-    let content = match std::fs::read_to_string(&source.credentials) {
-        Ok(content) => content,
+    let (content, source_label, _origin) = match read_credentials_content(source) {
+        Ok(loaded) => loaded,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let message = format!("No Claude Code login found. {}", source.relogin_hint());
             return (
@@ -222,21 +222,14 @@ async fn fetch_usage(
             return (result, None);
         }
     };
-    let mut credentials = match parse_credentials(&content, &source.label) {
+    let mut credentials = match parse_credentials(&content, &source_label) {
         Ok(credentials) => credentials,
         Err(message) => return (auth_result(id, message, None, None), None),
     };
 
     let can_refresh = source.owned || options.refresh_ambient_tokens;
     if credentials.is_expiring() && can_refresh {
-        match refresh_claude_credentials(
-            client,
-            &credentials,
-            &source.credentials,
-            &options.timeout,
-        )
-        .await
-        {
+        match refresh_claude_credentials(client, &credentials, source, &options.timeout).await {
             Ok(refreshed) => credentials = refreshed,
             Err(RefreshError::Rejected) => {
                 let message = format!("Claude login has expired. {}", source.relogin_hint());
@@ -518,18 +511,17 @@ impl Drop for RefreshLock {
 async fn refresh_claude_credentials(
     client: &reqwest::Client,
     credentials: &ClaudeCredentials,
-    path: &Path,
+    source: &CredentialSource,
     timeout: &std::time::Duration,
 ) -> Result<ClaudeCredentials, RefreshError> {
-    let _lock = RefreshLock::acquire(path)
+    let _lock = RefreshLock::acquire(&source.credentials)
         .await
         .ok_or_else(|| RefreshError::Failed("refresh lock busy".to_string()))?;
 
     // Another process may have refreshed while this one waited for the lock.
-    let content =
-        std::fs::read_to_string(path).map_err(|error| RefreshError::Failed(error.to_string()))?;
-    let current =
-        parse_credentials(&content, &credentials.source_label).map_err(RefreshError::Failed)?;
+    let (content, source_label, origin) = read_credentials_content(source)
+        .map_err(|error| RefreshError::Failed(error.to_string()))?;
+    let current = parse_credentials(&content, &source_label).map_err(RefreshError::Failed)?;
     if !current.is_expiring() {
         return Ok(current);
     }
@@ -593,8 +585,9 @@ async fn refresh_claude_credentials(
             Value::from(refresh_expires * 1000),
         );
     }
-    write_private_json(path, &root).map_err(RefreshError::Failed)?;
+    write_credentials_origin(&source.credentials, &origin, &root).map_err(RefreshError::Failed)?;
 
+    let _ = credentials;
     Ok(ClaudeCredentials {
         access_token,
         expires_at_epoch: Some(expires_at_epoch),
@@ -645,8 +638,275 @@ fn refresh_error_code(body: &str) -> Option<&'static str> {
         .find(|known| *known == code)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CredentialOrigin {
+    File,
+    #[cfg(target_os = "macos")]
+    MacOsKeychain { service: String },
+}
+
+fn read_credentials_content(
+    source: &CredentialSource,
+) -> Result<(String, String, CredentialOrigin), std::io::Error> {
+    match std::fs::read_to_string(&source.credentials) {
+        Ok(content) => Ok((content, source.label.clone(), CredentialOrigin::File)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(target_os = "macos")]
+            if let Some(service) = macos_keychain_service(&source.credentials)
+                && let Some(content) = read_macos_keychain(&service)
+            {
+                return Ok((
+                    content,
+                    format!("macOS Keychain ({service})"),
+                    CredentialOrigin::MacOsKeychain { service },
+                ));
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_credentials_origin(
+    path: &Path,
+    origin: &CredentialOrigin,
+    value: &Value,
+) -> Result<(), String> {
+    match origin {
+        CredentialOrigin::File => write_private_json(path, value),
+        #[cfg(target_os = "macos")]
+        CredentialOrigin::MacOsKeychain { service } => write_macos_keychain(service, value),
+    }
+}
+
 fn write_private_json(path: &Path, value: &Value) -> Result<(), String> {
     crate::platform::fs::write_private_json_atomic(path, value)
+}
+
+/// Computes the macOS Keychain service name Claude Code uses for a given
+/// `.credentials.json` path: `"Claude Code-credentials"` for `~/.claude`, or
+/// `"Claude Code-credentials-<sha256(config_dir)[0..8]>"` for a custom
+/// `CLAUDE_CONFIG_DIR`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_keychain_service(credentials_path: &Path) -> Option<String> {
+    if credentials_path.file_name().and_then(|name| name.to_str()) != Some(".credentials.json") {
+        return None;
+    }
+    let dir = credentials_path.parent()?;
+    let default_dir = crate::utils::home_dir().map(|home| home.join(".claude"));
+    if default_dir.as_deref() == Some(dir) {
+        return Some("Claude Code-credentials".to_string());
+    }
+    let suffix = sha256_hex_prefix8(dir.to_string_lossy().as_bytes());
+    Some(format!("Claude Code-credentials-{suffix}"))
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_keychain(service: &str) -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(output.stdout).ok()?;
+    let decoded = decode_keychain_secret(&raw);
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_keychain(service: &str, value: &Value) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let json = serde_json::to_string(value).map_err(|error| error.to_string())?;
+    let hex = encode_hex(json.as_bytes());
+    let account = find_macos_keychain_account(service)
+        .or_else(|| std::env::var("USER").ok().filter(|user| !user.is_empty()))
+        .unwrap_or_else(|| "claude".to_string());
+
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to launch macOS security tool: {error}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let command = format!(
+            "add-generic-password -U -a \"{}\" -s \"{}\" -X {}\n",
+            escape_security_arg(&account),
+            escape_security_arg(service),
+            hex
+        );
+        stdin
+            .write_all(command.as_bytes())
+            .map_err(|error| format!("failed to write to macOS security tool: {error}"))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("failed waiting on macOS security tool: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() || stderr.contains("security:") {
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            "macOS Keychain update failed".to_string()
+        } else {
+            format!("macOS Keychain update failed: {detail}")
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_keychain_account(service: &str) -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_keychain_account_attr(&stdout)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_keychain_account_attr(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("\"acct\"<blob>=\"")
+            && let Some(account) = rest.strip_suffix('"')
+            && !account.is_empty()
+        {
+            return Some(account.to_string());
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn decode_keychain_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return trimmed.to_string();
+    }
+    if trimmed.len() >= 2
+        && trimmed.len().is_multiple_of(2)
+        && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        let mut bytes = Vec::with_capacity(trimmed.len() / 2);
+        for chunk in trimmed.as_bytes().chunks_exact(2) {
+            if let Ok(text) = std::str::from_utf8(chunk)
+                && let Ok(value) = u8::from_str_radix(text, 16)
+            {
+                bytes.push(value);
+            } else {
+                return trimmed.to_string();
+            }
+        }
+        if let Ok(decoded) = String::from_utf8(bytes) {
+            let decoded_trimmed = decoded.trim();
+            if decoded_trimmed.starts_with('{') {
+                return decoded_trimmed.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn escape_security_arg(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// First 8 lowercase hex characters of SHA-256(input).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn sha256_hex_prefix8(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = input.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    format!("{:08x}", h[0])
 }
 
 fn parse_usage_response(
@@ -1242,5 +1502,47 @@ mod tests {
 
         assert_eq!(result.windows[0].used_percent, Some(100.0));
         assert_eq!(result.windows[1].used_percent, Some(0.0));
+    }
+
+    #[test]
+    fn computes_macos_keychain_service_names() {
+        let default_creds = crate::utils::home_dir()
+            .unwrap()
+            .join(".claude/.credentials.json");
+        assert_eq!(
+            macos_keychain_service(&default_creds).as_deref(),
+            Some("Claude Code-credentials")
+        );
+
+        let custom_creds = PathBuf::from("/tmp/custom-claude/.credentials.json");
+        assert_eq!(
+            macos_keychain_service(&custom_creds).as_deref(),
+            Some(format!(
+                "Claude Code-credentials-{}",
+                sha256_hex_prefix8(b"/tmp/custom-claude")
+            ))
+            .as_deref()
+        );
+
+        let custom_file = PathBuf::from("/tmp/custom-claude/other.json");
+        assert_eq!(macos_keychain_service(&custom_file), None);
+    }
+
+    #[test]
+    fn decodes_plain_and_hex_keychain_secrets() {
+        let json = r#"{"claudeAiOauth":{"accessToken":"tok"}}"#;
+        assert_eq!(decode_keychain_secret(json), json);
+        assert_eq!(decode_keychain_secret(&encode_hex(json.as_bytes())), json);
+    }
+
+    #[test]
+    fn parses_security_account_attribute_and_sha256() {
+        let sample = "attributes:\n    \"acct\"<blob>=\"moonyoung\"\n    \"svce\"<blob>=\"Claude Code-credentials\"\n";
+        assert_eq!(
+            parse_keychain_account_attr(sample).as_deref(),
+            Some("moonyoung")
+        );
+        assert_eq!(sha256_hex_prefix8(b""), "e3b0c442");
+        assert_eq!(sha256_hex_prefix8(b"abc"), "ba7816bf");
     }
 }
