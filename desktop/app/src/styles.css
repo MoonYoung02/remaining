@@ -668,6 +668,34 @@ body {
   cursor: default;
 }
 
+.auth-code-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.auth-code-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.auth-code-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.auth-code-row .account-input {
+  flex: 1;
+}
+
+.auth-code-submit-btn {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+}
+
 .account-remove-btn {
   background: transparent;
   border: 1px solid var(--border);

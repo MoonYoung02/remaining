@@ -476,29 +476,59 @@ fn email_from_logs(home: &Path) -> Option<String> {
     })
 }
 
+/// Signs the account in using terminal stdin (CLI mode).
+pub fn login(name: &str, home: &Path) -> Result<(), String> {
+    login_with_code_rx(name, home, None)
+}
+
 /// Signs the account in on Linux: agy's print mode starts its OAuth flow in
 /// the browser when it has no token, then runs /usage.
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn login(name: &str, home: &Path) -> Result<(), String> {
+pub fn login_with_code_rx(
+    name: &str,
+    home: &Path,
+    code_rx: Option<std::sync::mpsc::Receiver<String>>,
+) -> Result<(), String> {
+    use std::io::Write;
+
     prepare_home(home)?;
     let mut command = Command::new(agy_program());
     command
         .args(["--output-format", "json", "--print", "/usage"])
         .current_dir(home)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    if code_rx.is_some() {
+        command.stdin(std::process::Stdio::piped());
+    } else {
         // agy waits for the authorization code on stdin when the browser
         // redirect does not reach it; output() would give it /dev/null.
-        .stdin(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
+        command.stdin(std::process::Stdio::inherit());
+    }
     apply_env(&mut command, name, home);
-    let output = command.output().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             "Antigravity CLI (agy) is not installed or not on PATH".to_string()
         } else {
             format!("could not run agy: {}", error)
         }
     })?;
+
+    if let (Some(rx), Some(mut stdin)) = (code_rx, child.stdin.take()) {
+        std::thread::spawn(move || {
+            while let Ok(code) = rx.recv() {
+                if writeln!(stdin, "{}", code.trim()).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let status = child
+        .wait()
+        .map_err(|error| format!("could not wait for agy: {}", error))?;
     if !has_token(home) {
-        return Err(if output.status.success() {
+        return Err(if status.success() {
             "agy finished but saved no login in the account's home".to_string()
         } else {
             "the agy login did not complete".to_string()
@@ -512,8 +542,13 @@ pub fn login(name: &str, home: &Path) -> Result<(), String> {
 /// Google OAuth sign-in, capturing the newly saved Keychain token into the
 /// account's private home file, and immediately restoring the primary account.
 #[cfg(target_os = "macos")]
-pub fn login(name: &str, home: &Path) -> Result<(), String> {
+pub fn login_with_code_rx(
+    name: &str,
+    home: &Path,
+    code_rx: Option<std::sync::mpsc::Receiver<String>>,
+) -> Result<(), String> {
     use crate::platform::mackeychain;
+    use std::io::Write;
     use std::time::{Duration, Instant};
 
     prepare_home(home)?;
@@ -524,9 +559,13 @@ pub fn login(name: &str, home: &Path) -> Result<(), String> {
     command
         .args(["--output-format", "json", "--print", "/usage"])
         .current_dir(home)
-        .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit());
+    if code_rx.is_some() {
+        command.stdin(std::process::Stdio::piped());
+    } else {
+        command.stdin(std::process::Stdio::inherit());
+    }
     apply_env(&mut command, name, home);
 
     let mut child = command.spawn().map_err(|error| {
@@ -536,6 +575,16 @@ pub fn login(name: &str, home: &Path) -> Result<(), String> {
             format!("could not run agy: {}", error)
         }
     })?;
+
+    if let (Some(rx), Some(mut stdin)) = (code_rx, child.stdin.take()) {
+        std::thread::spawn(move || {
+            while let Ok(code) = rx.recv() {
+                if writeln!(stdin, "{}", code.trim()).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
+    }
 
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
@@ -575,7 +624,11 @@ pub fn login(name: &str, home: &Path) -> Result<(), String> {
 /// credential to appear in Credential Manager, saving it into DPAPI storage,
 /// and immediately restoring the primary account.
 #[cfg(windows)]
-pub fn login(name: &str, home: &Path) -> Result<(), String> {
+pub fn login_with_code_rx(
+    name: &str,
+    home: &Path,
+    _code_rx: Option<std::sync::mpsc::Receiver<String>>,
+) -> Result<(), String> {
     use crate::platform::wincred;
     use std::os::windows::process::CommandExt;
     use std::time::{Duration, Instant};

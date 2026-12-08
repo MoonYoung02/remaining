@@ -48,6 +48,7 @@ pub struct AppState {
     pub settings: RwLock<DesktopSettings>,
     pub cache: RwLock<SnapshotCache>,
     pub refresh_lock: Mutex<()>,
+    pub auth_code_tx: Mutex<Option<std::sync::mpsc::Sender<String>>>,
 }
 
 impl AppState {
@@ -56,6 +57,7 @@ impl AppState {
             settings: RwLock::new(settings),
             cache: RwLock::new(SnapshotCache::default()),
             refresh_lock: Mutex::new(()),
+            auth_code_tx: Mutex::new(None),
         }
     }
 }
@@ -558,9 +560,14 @@ async fn add_account(
     let before_names = configured_account_names(provider_id);
     let label_plan = plan_account_label(name.as_deref(), &before_names);
 
+    let (auth_tx, auth_rx) = std::sync::mpsc::channel::<String>();
+    {
+        *state.auth_code_tx.lock().await = Some(auth_tx);
+    }
+
     let provider_for_task = provider_norm.clone();
     let name_for_task = label_plan.account_name.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let task_result = tokio::task::spawn_blocking(move || -> Result<(), String> {
         #[cfg(windows)]
         if let Some(cli_bin) = find_remaining_cli() {
             use std::os::windows::process::CommandExt;
@@ -588,14 +595,22 @@ async fn add_account(
             ));
         }
 
-        account_cmd::run_result(AccountAction::Add {
-            provider: provider_for_task,
-            name: name_for_task,
-            login_args: Vec::new(),
-        })
+        account_cmd::run_result_with_auth_code(
+            AccountAction::Add {
+                provider: provider_for_task,
+                name: name_for_task,
+                login_args: Vec::new(),
+            },
+            Some(auth_rx),
+        )
     })
-    .await
-    .map_err(|error| format!("Account login task failed: {}", error))??;
+    .await;
+
+    {
+        *state.auth_code_tx.lock().await = None;
+    }
+
+    task_result.map_err(|error| format!("Account login task failed: {}", error))??;
 
     let added_name = configured_account_names(provider_id)
         .into_iter()
@@ -621,6 +636,20 @@ async fn add_account(
     }
 
     Ok(refresh_snapshots(&app, &state).await)
+}
+
+#[tauri::command]
+async fn submit_auth_code(state: State<'_, Arc<AppState>>, code: String) -> Result<(), String> {
+    let trimmed = code.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Please paste the authorization code from your browser.".to_string());
+    }
+    let guard = state.auth_code_tx.lock().await;
+    let Some(tx) = guard.as_ref() else {
+        return Err("No active login is waiting for a code. Try clicking + Add again.".to_string());
+    };
+    tx.send(trimmed)
+        .map_err(|_| "Login already ended. Please click + Add Antigravity again.".to_string())
 }
 
 #[tauri::command]
@@ -675,6 +704,7 @@ pub fn run() {
             open_main_flyout,
             hide_main_flyout,
             add_account,
+            submit_auth_code,
             remove_account,
         ])
         .setup(move |app| {

@@ -83,13 +83,20 @@ pub fn run(action: AccountAction) -> i32 {
 }
 
 pub fn run_result(action: AccountAction) -> Result<(), String> {
+    run_result_with_auth_code(action, None)
+}
+
+pub fn run_result_with_auth_code(
+    action: AccountAction,
+    auth_code_rx: Option<std::sync::mpsc::Receiver<String>>,
+) -> Result<(), String> {
     match action {
         AccountAction::Add {
             provider,
             name,
             login_args,
         } => supported_provider(&provider).and_then(|id| match id {
-            ProviderId::Antigravity => add_agy(name),
+            ProviderId::Antigravity => add_agy(name, auth_code_rx),
             _ => add(id, name, &login_args),
         }),
         AccountAction::List { provider } => match provider {
@@ -409,7 +416,10 @@ fn default_agy_email() -> Option<String> {
     crate::utils::home_dir().and_then(|home| agy::signed_in_email(&home))
 }
 
-fn add_agy(name: Option<String>) -> Result<(), String> {
+fn add_agy(
+    name: Option<String>,
+    auth_code_rx: Option<std::sync::mpsc::Receiver<String>>,
+) -> Result<(), String> {
     let id = ProviderId::Antigravity;
     let (config_path, mut config) = accounts::read_config_for_edit()?;
     let existing = accounts::configured_accounts(&config, id);
@@ -440,7 +450,7 @@ fn add_agy(name: Option<String>) -> Result<(), String> {
     println!(
         "Opening the Google sign-in for Antigravity. Sign in with the account you want to add."
     );
-    agy::login("pending", &pending).map_err(discard)?;
+    agy::login_with_code_rx("pending", &pending, auth_code_rx).map_err(discard)?;
     let email = agy::signed_in_email(&pending);
 
     if let Some(email) = &email {

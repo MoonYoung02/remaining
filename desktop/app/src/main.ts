@@ -26,7 +26,10 @@ let selectedProviderId = 'codex';
 let showSettings = false;
 let editingLabelKey: string | null = null;
 let accountBusy = false;
+let pendingAuthProvider: string | null = null;
 let accountNameDraft = '';
+let authCodeDraft = '';
+let authCodeSubmitting = false;
 let accountMessage: { text: string; isError: boolean } | null = null;
 let pendingRender = false;
 const expandedSections = new Set<string>();
@@ -519,6 +522,19 @@ function renderSettingsView(state: DesktopStatePayload): string {
             <button class="account-add-btn" data-add-account="claude" ${accountBusy ? 'disabled' : ''}>+ Add Claude</button>
             <button class="account-add-btn" data-add-account="antigravity" ${accountBusy ? 'disabled' : ''}>+ Add Antigravity</button>
           </div>
+          ${
+            accountBusy && pendingAuthProvider === 'antigravity'
+              ? `
+            <div class="auth-code-box">
+              <div class="auth-code-hint">If Google shows an authorization code (e.g. 4/0A...), paste it here:</div>
+              <div class="auth-code-row">
+                <input id="auth-code-input" class="account-input" type="text" value="${esc(authCodeDraft)}" placeholder="Paste authorization code..." ${authCodeSubmitting ? 'disabled' : ''} />
+                <button class="account-add-btn auth-code-submit-btn" id="btn-submit-auth-code" ${authCodeSubmitting ? 'disabled' : ''}>Submit</button>
+              </div>
+            </div>
+          `
+              : ''
+          }
           ${accountMessage ? `<div class="account-msg ${accountMessage.isError ? 'tone-text-critical' : 'tone-text-good'}">${esc(accountMessage.text)}</div>` : ''}
         </div>
       </div>
@@ -746,6 +762,48 @@ function bindEvents(): void {
     }
   });
 
+  const authCodeInput = document.getElementById('auth-code-input') as HTMLInputElement | null;
+  authCodeInput?.addEventListener('input', () => {
+    authCodeDraft = authCodeInput.value;
+  });
+  authCodeInput?.addEventListener('blur', (e) => {
+    if (pendingRender && !(e.relatedTarget instanceof HTMLButtonElement)) {
+      pendingRender = false;
+      render();
+    }
+  });
+
+  const submitAuthCode = async () => {
+    const input = document.getElementById('auth-code-input') as HTMLInputElement | null;
+    const code = (input ? input.value : authCodeDraft).trim();
+    if (!code || authCodeSubmitting) return;
+    authCodeDraft = code;
+    authCodeSubmitting = true;
+    accountMessage = { text: 'Submitting authorization code...', isError: false };
+    render();
+    try {
+      await invoke('submit_auth_code', { code });
+      authCodeDraft = '';
+      accountMessage = { text: 'Code sent! Finishing Antigravity sign-in...', isError: false };
+    } catch (err) {
+      accountMessage = { text: String(err), isError: true };
+    } finally {
+      authCodeSubmitting = false;
+      render();
+    }
+  };
+
+  document.getElementById('btn-submit-auth-code')?.addEventListener('click', () => {
+    void submitAuthCode();
+  });
+
+  authCodeInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void submitAuthCode();
+    }
+  });
+
   document.querySelectorAll<HTMLElement>('[data-add-account]').forEach((el) => {
     el.addEventListener('click', async () => {
       const provider = el.dataset.addAccount;
@@ -755,17 +813,29 @@ function bindEvents(): void {
       accountNameDraft = rawValue;
       const name = rawValue.trim() || null;
       accountBusy = true;
+      pendingAuthProvider = provider;
+      authCodeDraft = '';
+      authCodeSubmitting = false;
       pendingRender = false;
-      accountMessage = { text: `Opening ${provider} login... complete sign-in in the window.`, isError: false };
+      accountMessage = {
+        text:
+          provider === 'antigravity'
+            ? 'Opening Google sign-in... copy the code from the browser and paste it below.'
+            : `Opening ${provider} login... complete sign-in in the window.`,
+        isError: false,
+      };
       render();
       try {
         appState = await invoke<DesktopStatePayload>('add_account', { provider, name });
         accountNameDraft = '';
+        authCodeDraft = '';
         accountMessage = { text: `Added ${provider} account successfully.`, isError: false };
       } catch (err) {
         accountMessage = { text: String(err), isError: true };
       } finally {
         accountBusy = false;
+        pendingAuthProvider = null;
+        authCodeSubmitting = false;
         render();
       }
     });
