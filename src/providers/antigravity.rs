@@ -205,6 +205,8 @@ pub fn kill_running_probes() {
     }
     #[cfg(windows)]
     crate::platform::wincred::restore_backup_if_needed();
+    #[cfg(target_os = "macos")]
+    crate::platform::mackeychain::restore_backup_if_needed();
 }
 
 #[cfg(unix)]
@@ -339,14 +341,20 @@ fn path_without_browser() -> Option<String> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("remaining").join("no-browser");
-    let script = dir.join("xdg-open");
-
-    if std::fs::read_to_string(&script).ok().as_deref() != Some(SCRIPT) {
-        std::fs::create_dir_all(&dir).ok()?;
-        let temporary = dir.join(format!(".xdg-open.{}", std::process::id()));
-        std::fs::write(&temporary, SCRIPT).ok()?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).ok()?;
-        std::fs::rename(&temporary, &script).ok()?;
+    let names: &[&str] = if cfg!(target_os = "macos") {
+        &["xdg-open", "open"]
+    } else {
+        &["xdg-open"]
+    };
+    for name in names {
+        let script = dir.join(name);
+        if std::fs::read_to_string(&script).ok().as_deref() != Some(SCRIPT) {
+            std::fs::create_dir_all(&dir).ok()?;
+            let temporary = dir.join(format!(".{}.{}", name, std::process::id()));
+            std::fs::write(&temporary, SCRIPT).ok()?;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).ok()?;
+            std::fs::rename(&temporary, &script).ok()?;
+        }
     }
 
     let inherited = std::env::var("PATH").unwrap_or_default();

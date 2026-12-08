@@ -67,7 +67,9 @@ const SHARED_CLI: &[&str] = &[
 pub const TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 #[cfg(windows)]
 pub const WINCRED_FILE: &str = ".gemini/antigravity-cli/antigravity-wincred.dpapi";
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+pub const MACKEYCHAIN_FILE: &str = ".gemini/antigravity-cli/antigravity-keychain-token";
+#[cfg(any(windows, target_os = "macos"))]
 const EMAIL_FILE: &str = ".gemini/antigravity-cli/account-email.txt";
 
 fn real_home() -> Option<PathBuf> {
@@ -170,6 +172,15 @@ pub fn prepare_home(home: &Path) -> Result<(), String> {
     );
     let path = shim_dir(home).join("xdg-open");
     write_if_changed(&path, &xdg_open, 0o755).map_err(|error| fail(&path, error))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let mac_open = format!(
+            "#!/bin/sh\n{MARKER}: open links as the real user, not in the agy account home.\n{RESTORE_ENV}exec /usr/bin/open \"$@\"\n"
+        );
+        let path = shim_dir(home).join("open");
+        write_if_changed(&path, &mac_open, 0o755).map_err(|error| fail(&path, error))?;
+    }
     Ok(())
 }
 
@@ -268,30 +279,60 @@ pub fn has_token(home: &Path) -> bool {
     if std::fs::metadata(home.join(WINCRED_FILE)).is_ok_and(|meta| meta.len() > 0) {
         return true;
     }
+    #[cfg(target_os = "macos")]
+    if std::fs::metadata(home.join(MACKEYCHAIN_FILE)).is_ok_and(|meta| meta.len() > 0) {
+        return true;
+    }
     std::fs::metadata(home.join(TOKEN_FILE)).is_ok_and(|meta| meta.len() > 0)
 }
 
-/// Email of the signed-in account: cached email file (Windows), the token's
-/// id_token claims, else the newest agy log that names it.
+/// Email of the signed-in account: cached email file (Windows/macOS), the
+/// saved credential or token's id_token claims, else the newest agy log.
 pub fn signed_in_email(home: &Path) -> Option<String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Ok(text) = std::fs::read_to_string(home.join(EMAIL_FILE)) {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(blob) = std::fs::read(home.join(MACKEYCHAIN_FILE))
+        && let Some(email) = extract_email_from_blob(&blob)
+    {
+        return Some(email);
+    }
+    #[cfg(target_os = "macos")]
+    if real_home().as_deref() == Some(home)
+        && let Ok(Some(blob)) = crate::platform::mackeychain::read_generic(
+            crate::platform::mackeychain::AGY_KEYCHAIN_SERVICE,
+            crate::platform::mackeychain::AGY_KEYCHAIN_ACCOUNT,
+        )
+        && let Some(email) = extract_email_from_blob(&blob)
+    {
+        return Some(email);
+    }
     email_from_token(&home.join(TOKEN_FILE)).or_else(|| email_from_logs(home))
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn extract_email_from_blob(blob: &[u8]) -> Option<String> {
+    use base64::Engine;
     let text = std::str::from_utf8(blob).ok()?.trim();
+    if let Some(encoded) = text.strip_prefix("go-keyring-base64:") {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded))
+            .ok()?;
+        let decoded_str = std::str::from_utf8(&decoded).ok()?.trim();
+        let value: serde_json::Value = serde_json::from_str(decoded_str).ok()?;
+        return find_email(&value);
+    }
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     find_email(&value)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn save_cached_email(home: &Path, email: &str) {
     let trimmed = email.trim();
     if !trimmed.is_empty() {
@@ -310,7 +351,14 @@ where
         )?;
         Ok(f())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _lock = crate::platform::mackeychain::AgyCredentialLock::acquire(
+            std::time::Duration::from_secs(30),
+        )?;
+        Ok(f())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Ok(f())
     }
@@ -339,7 +387,26 @@ where
         drop(guard);
         Ok(out)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use crate::platform::mackeychain;
+        let cred_path = home.join(MACKEYCHAIN_FILE);
+        let saved = mackeychain::load_credential_file(&cred_path)?;
+        let guard = mackeychain::CredentialSwapGuard::begin(std::time::Duration::from_secs(30))?;
+        guard.activate(&saved)?;
+        let out = f();
+        if let Ok(Some(updated)) = guard.read_active() {
+            if !updated.is_empty() && updated != saved {
+                let _ = mackeychain::save_credential_file(&cred_path, &updated);
+            }
+            if let Some(email) = extract_email_from_blob(&updated) {
+                save_cached_email(home, &email);
+            }
+        }
+        drop(guard);
+        Ok(out)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = home;
         Ok(f())
@@ -409,9 +476,9 @@ fn email_from_logs(home: &Path) -> Option<String> {
     })
 }
 
-/// Signs the account in: agy's print mode starts its OAuth flow in the
-/// browser when it has no token, then runs /usage.
-#[cfg(not(windows))]
+/// Signs the account in on Linux: agy's print mode starts its OAuth flow in
+/// the browser when it has no token, then runs /usage.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn login(name: &str, home: &Path) -> Result<(), String> {
     prepare_home(home)?;
     let mut command = Command::new(agy_program());
@@ -438,6 +505,68 @@ pub fn login(name: &str, home: &Path) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// Signs the account in on macOS by temporarily backing up and clearing the
+/// active `gemini/antigravity` Keychain item, running `agy` to perform the
+/// Google OAuth sign-in, capturing the newly saved Keychain token into the
+/// account's private home file, and immediately restoring the primary account.
+#[cfg(target_os = "macos")]
+pub fn login(name: &str, home: &Path) -> Result<(), String> {
+    use crate::platform::mackeychain;
+    use std::time::{Duration, Instant};
+
+    prepare_home(home)?;
+    let guard = mackeychain::CredentialSwapGuard::begin(Duration::from_secs(30))?;
+    guard.clear_active()?;
+
+    let mut command = Command::new(agy_program());
+    command
+        .args(["--output-format", "json", "--print", "/usage"])
+        .current_dir(home)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    apply_env(&mut command, name, home);
+
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "Antigravity CLI (agy) is not installed or not on PATH".to_string()
+        } else {
+            format!("could not run agy: {}", error)
+        }
+    })?;
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    if let Some(blob) = guard.read_active()?.filter(|b| !b.is_empty()) {
+        mackeychain::save_credential_file(&home.join(MACKEYCHAIN_FILE), &blob)?;
+        if let Some(email) = extract_email_from_blob(&blob).or_else(|| email_from_logs(home)) {
+            save_cached_email(home, &email);
+        }
+        drop(guard);
+        return Ok(());
+    }
+
+    drop(guard);
+    if std::fs::metadata(home.join(TOKEN_FILE)).is_ok_and(|meta| meta.len() > 0) {
+        return Ok(());
+    }
+
+    Err("the agy login did not complete".to_string())
 }
 
 /// Signs the account in on Windows by temporarily backing up and clearing the
@@ -535,7 +664,25 @@ pub fn move_token(from_home: &Path, to_home: &Path) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let src = from_home.join(MACKEYCHAIN_FILE);
+        let dst = to_home.join(MACKEYCHAIN_FILE);
+        if src.exists() {
+            std::fs::rename(&src, &dst)
+                .map_err(|error| format!("could not update {}: {}", dst.display(), error))?;
+        } else {
+            let dst_token = to_home.join(TOKEN_FILE);
+            std::fs::rename(from_home.join(TOKEN_FILE), &dst_token)
+                .map_err(|error| format!("could not update {}: {}", dst_token.display(), error))?;
+        }
+        let src_email = from_home.join(EMAIL_FILE);
+        if src_email.exists() {
+            let _ = std::fs::rename(&src_email, to_home.join(EMAIL_FILE));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let dst = to_home.join(TOKEN_FILE);
         std::fs::rename(from_home.join(TOKEN_FILE), &dst)
@@ -552,6 +699,16 @@ pub fn forget_token(home: &Path) -> Result<(), String> {
             std::fs::rename(&wincred_file, wincred_file.with_extension("old")).map_err(
                 |error| format!("could not move {} aside: {}", wincred_file.display(), error),
             )?;
+        }
+        let _ = std::fs::remove_file(home.join(EMAIL_FILE));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mac_file = home.join(MACKEYCHAIN_FILE);
+        if mac_file.exists() {
+            std::fs::rename(&mac_file, mac_file.with_extension("old")).map_err(|error| {
+                format!("could not move {} aside: {}", mac_file.display(), error)
+            })?;
         }
         let _ = std::fs::remove_file(home.join(EMAIL_FILE));
     }
@@ -631,12 +788,12 @@ pub fn exec(name: &str, home: &Path, args: &[String]) -> String {
     let mut command = Command::new(agy_program());
     command.args(args);
     apply_env(&mut command, name, home);
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::process::CommandExt;
         format!("could not start agy: {}", command.exec())
     }
-    #[cfg(not(unix))]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         match with_account_credential(home, || command.status()) {
             Ok(Ok(status)) => std::process::exit(status.code().unwrap_or(1)),
@@ -658,6 +815,15 @@ mod tests {
         let token = serde_json::json!({"token": {"access_token": "x", "id_token": format!("h.{}.s", claims)}});
         assert_eq!(find_email(&token).as_deref(), Some("me@example.com"));
         assert_eq!(find_email(&serde_json::json!({"a": 1})), None);
+
+        let wrapped = format!(
+            "go-keyring-base64:{}",
+            base64::engine::general_purpose::STANDARD.encode(token.to_string())
+        );
+        assert_eq!(
+            extract_email_from_blob(wrapped.as_bytes()).as_deref(),
+            Some("me@example.com")
+        );
     }
 
     #[cfg(unix)]
