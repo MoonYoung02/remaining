@@ -93,7 +93,10 @@ pub fn read_generic(service: &str, account: &str) -> Result<Option<Vec<u8>>, Str
             output.status.code()
         )
     } else {
-        format!("macOS Keychain read failed for '{}/{}': {}", service, account, detail)
+        format!(
+            "macOS Keychain read failed for '{}/{}': {}",
+            service, account, detail
+        )
     })
 }
 
@@ -357,7 +360,10 @@ mod tests {
         );
 
         let plain_json = "{\"email\":\"a@b.com\"}\n";
-        assert_eq!(decode_security_output(plain_json), b"{\"email\":\"a@b.com\"}");
+        assert_eq!(
+            decode_security_output(plain_json),
+            b"{\"email\":\"a@b.com\"}"
+        );
 
         let hex_json = format!("{}\n", encode_hex(b"{\"email\":\"a@b.com\"}\n"));
         assert_eq!(

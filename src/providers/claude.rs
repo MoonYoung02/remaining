@@ -642,7 +642,9 @@ fn refresh_error_code(body: &str) -> Option<&'static str> {
 enum CredentialOrigin {
     File,
     #[cfg(target_os = "macos")]
-    MacOsKeychain { service: String },
+    MacOsKeychain {
+        service: String,
+    },
 }
 
 fn read_credentials_content(

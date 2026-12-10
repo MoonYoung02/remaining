@@ -264,7 +264,11 @@ pub fn agy_program() -> PathBuf {
     }
 
     #[cfg(not(windows))]
-    for dir in ["/opt/homebrew/bin/agy", "/usr/local/bin/agy", "/usr/bin/agy"] {
+    for dir in [
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+        "/usr/bin/agy",
+    ] {
         let p = PathBuf::from(dir);
         if p.is_file() {
             return p;
