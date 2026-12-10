@@ -92,8 +92,17 @@ fn probe_due(stamp: &Path, interval: Duration) -> bool {
 
 /// Records a probe attempt, successful or not, so a failing agy is not rerun
 /// on every refresh either.
+///
+/// The time is set explicitly: rewriting an empty file with nothing does not
+/// move its mtime on Windows, which left the stamp at the first probe and let
+/// every refresh after the first interval probe again.
 fn mark_probe(stamp: &Path) {
-    let _ = std::fs::write(stamp, b"");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(stamp)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
 }
 
 pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
@@ -983,6 +992,18 @@ pub(crate) mod tests {
         mark_probe(&stamp);
         assert!(!probe_due(&stamp, Duration::from_secs(1800)));
         assert!(probe_due(&stamp, Duration::ZERO));
+
+        // A stamp that has aged past the interval is renewed by the next probe.
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stamp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(probe_due(&stamp, Duration::from_secs(1800)));
+        mark_probe(&stamp);
+        assert!(!probe_due(&stamp, Duration::from_secs(1800)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
