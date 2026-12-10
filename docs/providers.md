@@ -77,6 +77,8 @@ Discovery priority:
 
 Reports 5-hour rolling sprint windows, weekly baseline caps, and reset timestamps per model group (Gemini Models, Claude and GPT models).
 
+When no Language Server answers, `remaining` runs `agy` itself to ask for usage, at most once every 30 minutes per account, and shows the last answer in between. Every agy run also starts agy's self-updater, which on Windows briefly opens a console window that `remaining` cannot hide. Change the gap with `cli_probe_interval_secs` on the Antigravity account or `REMAINING_AGY_PROBE_INTERVAL_SECS` (seconds), and turn the probe off with `"cli_probe": false` or a gap of `0`; quota from a running agy session or the Antigravity IDE still shows up.
+
 ## Devin
 
 Reads the Devin CLI session token (`windsurf_api_key`) and `api_server_url` from `~/.local/share/devin/credentials.toml`, and `org_id` from `~/.config/devin/config.json`. A token can also come from `DEVIN_API_TOKEN`, `DEVIN_SESSION_TOKEN`, or `DEVIN_API_KEY`.
@@ -114,7 +116,7 @@ Provider entries accept three forms:
 - `{ ...settings }` — a single account (the original form)
 - an absent provider key — the implicit default account, unchanged from before
 
-Every account accepts a `name` (shown as `Provider (name)`, in JSON `account`, and as the stable JSON `key` `provider:name`) plus provider-specific overrides. A provider with an entry in the config is checked by default. Supported keys: `config_dir` (claude: a `CLAUDE_CONFIG_DIR`), `refresh` (claude: `true` lets `remaining` refresh a login outside its own account dirs), `credentials_file`/`auth_file` (codex, claude, antigravity, devin), `api_key`/`api_key_env`/`api_key_file` (zai, minimax, opencode), `organization_id`/`project_id`/`quota_url`/`api_host` (zai), `session_cookie`/`cookie_header`/`session_file` (ollama), `cookie_header`/`workspace_id`/`config_file` (opencode), `plan` (minimax), `ls_address` (antigravity), and `token`/`token_env`/`credentials_file`/`config_file`/`api_server_url`/`org_id` (devin). Settings take precedence over environment variables and default files.
+Every account accepts a `name` (shown as `Provider (name)`, in JSON `account`, and as the stable JSON `key` `provider:name`) plus provider-specific overrides. A provider with an entry in the config is checked by default. Supported keys: `config_dir` (claude: a `CLAUDE_CONFIG_DIR`), `refresh` (claude: `true` lets `remaining` refresh a login outside its own account dirs), `credentials_file`/`auth_file` (codex, claude, antigravity, devin), `api_key`/`api_key_env`/`api_key_file` (zai, minimax, opencode), `organization_id`/`project_id`/`quota_url`/`api_host` (zai), `session_cookie`/`cookie_header`/`session_file` (ollama), `cookie_header`/`workspace_id`/`config_file` (opencode), `plan` (minimax), `ls_address`/`cli_probe`/`cli_probe_interval_secs` (antigravity), and `token`/`token_env`/`credentials_file`/`config_file`/`api_server_url`/`org_id` (devin). Settings take precedence over environment variables and default files.
 
 ### Claude accounts
 
