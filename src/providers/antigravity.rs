@@ -29,6 +29,82 @@ fn live_quota_cache_path() -> PathBuf {
     std::env::temp_dir().join("agy_live_quota.json")
 }
 
+/// How long a statusline or probe cache counts as live, before agy is asked again.
+const LIVE_CACHE_MAX_AGE: Duration = Duration::from_secs(120);
+
+/// Default gap between two `agy` usage probes of one account.
+///
+/// Every agy run starts its self-updater, which runs `agy --version` without
+/// hiding its console window, so on Windows each probe flashes a window that
+/// `CREATE_NO_WINDOW` on our own spawn cannot suppress. The desktop app
+/// refreshes every five minutes by default; probing agy at most every 30
+/// minutes (and serving the last answer in between) keeps that to a minimum.
+const DEFAULT_CLI_PROBE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// Environment override for the probe gap in seconds; `0` turns the probe off.
+const CLI_PROBE_INTERVAL_ENV: &str = "REMAINING_AGY_PROBE_INTERVAL_SECS";
+
+/// The gap between agy probes for an account, or `None` when probing is off.
+///
+/// Read from the account's `cli_probe_interval_secs` setting, then
+/// `REMAINING_AGY_PROBE_INTERVAL_SECS`; `"cli_probe": false` or a gap of 0
+/// turns the probe off.
+fn cli_probe_interval(account: &AccountContext) -> Option<Duration> {
+    if account
+        .setting(&["cli_probe", "cliProbe"])
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return None;
+    }
+    let secs = account
+        .setting(&["cli_probe_interval_secs", "cliProbeIntervalSecs"])
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            std::env::var(CLI_PROBE_INTERVAL_ENV)
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+        });
+    match secs {
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+        None => Some(DEFAULT_CLI_PROBE_INTERVAL),
+    }
+}
+
+/// Stamp file whose mtime records the last agy probe of a cache's account.
+fn probe_stamp_path(cache: &Path) -> PathBuf {
+    let mut name = cache.file_name().unwrap_or_default().to_os_string();
+    name.push(".probe");
+    cache.with_file_name(name)
+}
+
+/// Whether the last probe recorded in `stamp` is at least `interval` old.
+/// Shared by every `remaining` process through the file, so CLI runs, the
+/// statusline fallback and the desktop app do not each probe on their own.
+fn probe_due(stamp: &Path, interval: Duration) -> bool {
+    std::fs::metadata(stamp)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_none_or(|elapsed| elapsed >= interval)
+}
+
+/// Records a probe attempt, successful or not, so a failing agy is not rerun
+/// on every refresh either.
+///
+/// The time is set explicitly: rewriting an empty file with nothing does not
+/// move its mtime on Windows, which left the stamp at the first probe and let
+/// every refresh after the first interval probe again.
+fn mark_probe(stamp: &Path) {
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(stamp)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+}
+
 pub async fn fetch(options: &FetchOptions, account: &AccountContext) -> ProviderResult {
     // An account added with `remaining account add antigravity` lives in its
     // own home; only a probe run as that account can see its quota.
@@ -54,7 +130,8 @@ async fn fetch_default(options: &FetchOptions, account: &AccountContext) -> Prov
     let id = ProviderId::Antigravity;
 
     // 1. Try local cache (from active session statusline or recent CLI execution)
-    if let Some(cached) = try_fetch_from_cache(&live_quota_cache_path()) {
+    let cache = live_quota_cache_path();
+    if let Some(cached) = try_fetch_from_cache(&cache, LIVE_CACHE_MAX_AGE) {
         return cached;
     }
 
@@ -98,9 +175,18 @@ async fn fetch_default(options: &FetchOptions, account: &AccountContext) -> Prov
         }
     }
 
-    // 3. Try Antigravity CLI print mode (`agy --output-format json --print "/usage"`)
-    if let Some(cli_res) = try_fetch_via_cli(*options.timeout).await {
-        return cli_res;
+    // 3. Try Antigravity CLI print mode (`agy --output-format json --print "/usage"`),
+    //    at most once per probe interval; in between, the last answer stands.
+    if let Some(interval) = cli_probe_interval(account) {
+        let stamp = probe_stamp_path(&cache);
+        if probe_due(&stamp, interval) {
+            mark_probe(&stamp);
+            if let Some(cli_res) = try_fetch_via_cli(*options.timeout).await {
+                return cli_res;
+            }
+        } else if let Some(cached) = try_fetch_from_cache(&cache, interval) {
+            return cached;
+        }
     }
 
     // 4. Try standalone Google CloudCode API with OAuth token if available (Enterprise fallback)
@@ -130,19 +216,22 @@ async fn fetch_default(options: &FetchOptions, account: &AccountContext) -> Prov
     }
 }
 
-fn try_fetch_from_cache(path: &Path) -> Option<ProviderResult> {
+/// The quota cached in `path` while it is at most `max_age` old, dated by
+/// when it was written.
+fn try_fetch_from_cache(path: &Path, max_age: Duration) -> Option<ProviderResult> {
     let metadata = std::fs::metadata(path).ok()?;
     let modified = metadata.modified().ok()?;
     let elapsed = modified.elapsed().ok()?;
-    if elapsed > Duration::from_secs(120) {
+    if elapsed > max_age {
         return None;
     }
 
     let content = std::fs::read_to_string(path).ok()?;
     let body: Value = serde_json::from_str(&content).ok()?;
-    let parsed = parse_quota_summary(&body, None, "Antigravity Cache".to_string());
+    let mut parsed = parse_quota_summary(&body, None, "Antigravity Cache".to_string());
 
     if parsed.status == ProviderStatus::Available {
+        parsed.fetched_at = chrono::DateTime::<chrono::Local>::from(modified);
         Some(parsed)
     } else {
         None
@@ -388,8 +477,16 @@ async fn fetch_account_home(
     let label = crate::engine::accounts::collapse_home(&home);
 
     let cache = account_cache_path(&name);
-    let mut result = try_fetch_from_cache(&cache);
-    if result.is_none() && agy::has_token(&home) {
+    let mut result = try_fetch_from_cache(&cache, LIVE_CACHE_MAX_AGE);
+    let interval = cli_probe_interval(account);
+    let stamp = probe_stamp_path(&cache);
+    if result.is_none()
+        && let Some(interval) = interval
+        && !probe_due(&stamp, interval)
+    {
+        result = try_fetch_from_cache(&cache, interval);
+    } else if result.is_none() && interval.is_some() && agy::has_token(&home) {
+        mark_probe(&stamp);
         let timeout = *options.timeout;
         let probe_name = name.clone();
         let probe_home = home.clone();
@@ -857,6 +954,58 @@ fn parse_reset_epoch(s: &str) -> Option<i64> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    fn account_with(settings: Value) -> AccountContext {
+        AccountContext {
+            name: None,
+            settings,
+        }
+    }
+
+    #[test]
+    fn cli_probe_interval_follows_settings() {
+        let interval = |settings| cli_probe_interval(&account_with(settings));
+        assert_eq!(
+            interval(serde_json::json!({"cli_probe_interval_secs": 600})),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            interval(serde_json::json!({"cli_probe_interval_secs": 0})),
+            None
+        );
+        assert_eq!(interval(serde_json::json!({"cli_probe": false})), None);
+        assert_eq!(
+            interval(serde_json::json!({"cli_probe": true, "cliProbeIntervalSecs": 60})),
+            Some(Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn probe_is_due_until_stamped() {
+        let dir = std::env::temp_dir().join(format!("remaining-probe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = probe_stamp_path(&dir.join("agy_live_quota.json"));
+        assert_eq!(stamp.file_name().unwrap(), "agy_live_quota.json.probe");
+        let _ = std::fs::remove_file(&stamp);
+
+        assert!(probe_due(&stamp, Duration::from_secs(1800)));
+        mark_probe(&stamp);
+        assert!(!probe_due(&stamp, Duration::from_secs(1800)));
+        assert!(probe_due(&stamp, Duration::ZERO));
+
+        // A stamp that has aged past the interval is renewed by the next probe.
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stamp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(probe_due(&stamp, Duration::from_secs(1800)));
+        mark_probe(&stamp);
+        assert!(!probe_due(&stamp, Duration::from_secs(1800)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_antigravity_quota_summary_fixture() {

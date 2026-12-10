@@ -29,7 +29,7 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     }
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
@@ -93,7 +93,10 @@ pub fn read_generic(service: &str, account: &str) -> Result<Option<Vec<u8>>, Str
             output.status.code()
         )
     } else {
-        format!("macOS Keychain read failed for '{}/{}': {}", service, account, detail)
+        format!(
+            "macOS Keychain read failed for '{}/{}': {}",
+            service, account, detail
+        )
     })
 }
 
@@ -357,7 +360,10 @@ mod tests {
         );
 
         let plain_json = "{\"email\":\"a@b.com\"}\n";
-        assert_eq!(decode_security_output(plain_json), b"{\"email\":\"a@b.com\"}");
+        assert_eq!(
+            decode_security_output(plain_json),
+            b"{\"email\":\"a@b.com\"}"
+        );
 
         let hex_json = format!("{}\n", encode_hex(b"{\"email\":\"a@b.com\"}\n"));
         assert_eq!(
